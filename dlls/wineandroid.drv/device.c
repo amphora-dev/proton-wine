@@ -45,6 +45,7 @@
 #include "winioctl.h"
 #include "ddk/wdm.h"
 #include "android.h"
+#include "wine/android_gamepad.h"
 #include "wine/server.h"
 #include "wine/debug.h"
 
@@ -106,8 +107,12 @@ enum android_ioctl
     IOCTL_SET_CAPTURE,
     IOCTL_SET_CURSOR,
     IOCTL_PRESENT_CONNECT,
+    IOCTL_GAMEPAD_CONNECT,
+    IOCTL_SET_POINTER_CAPTURE,
     NB_IOCTLS
 };
+
+C_ASSERT( IOCTL_GAMEPAD_CONNECT == ANDROID_GAMEPAD_IOCTL_CODE );
 
 #define NB_CACHED_BUFFERS 4
 
@@ -263,6 +268,19 @@ struct ioctl_android_present_connect
 {
     struct ioctl_header hdr;
 };
+
+struct ioctl_android_gamepad_connect
+{
+    struct ioctl_header hdr;
+};
+
+struct ioctl_android_set_pointer_capture
+{
+    struct ioctl_header hdr;
+    BOOL                capture;
+};
+
+static int pointer_capture_client_fd = -1;
 
 static struct native_win_data *data_map[65536];
 
@@ -878,6 +896,44 @@ static int presentConnect_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD o
     return 0;
 }
 
+static int gamepadConnect_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd )
+{
+    int fd;
+
+    if (in_size < sizeof(struct ioctl_android_gamepad_connect)) return -EINVAL;
+    if ((fd = gamepad_host_connect()) < 0) return fd;
+    *reply_fd = fd;
+    return 0;
+}
+
+static void notify_pointer_capture( JNIEnv *env, BOOL capture )
+{
+    static jmethodID method;
+    jobject object;
+
+    if (!(object = load_java_method( env, &method, "setPointerCapture", "(Z)V" ))) return;
+    (*env)->CallVoidMethod( env, object, method, capture ? JNI_TRUE : JNI_FALSE );
+}
+
+static int setPointerCapture_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd )
+{
+    struct ioctl_android_set_pointer_capture *res = data;
+
+    if (in_size < sizeof(*res)) return -EINVAL;
+    LOG( TRACE, "capture %d\n", res->capture );
+    notify_pointer_capture( env, res->capture );
+    return 0;
+}
+
+void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int duration_ms )
+{
+    static jmethodID method;
+    jobject object;
+
+    if (!(object = load_java_method( env, &method, "gamepadRumble", "(IIII)V" ))) return;
+    (*env)->CallVoidMethod( env, object, method, id, low, high, duration_ms );
+}
+
 typedef int (*ioctl_func)( JNIEnv* env, void *in, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd );
 static const ioctl_func ioctl_funcs[] =
 {
@@ -895,6 +951,8 @@ static const ioctl_func ioctl_funcs[] =
     setCapture_ioctl,           /* IOCTL_SET_CAPTURE */
     setCursor_ioctl,            /* IOCTL_SET_CURSOR */
     presentConnect_ioctl,       /* IOCTL_PRESENT_CONNECT */
+    gamepadConnect_ioctl,       /* IOCTL_GAMEPAD_CONNECT */
+    setPointerCapture_ioctl,    /* IOCTL_SET_POINTER_CAPTURE */
 };
 
 static ALooper *looper;
@@ -977,6 +1035,11 @@ static int handle_ioctl_message( JNIEnv *env, int fd )
             status = ioctl_funcs[code]( env, buffer, ret, buf_size, &reply_size, &reply_fd );
             if (IOCTL_CREATE_DESKTOP_VIEW == code) /* special case: desktop client */
                 desktop_client_fd = fd;
+            else if (IOCTL_SET_POINTER_CAPTURE == code && status == 0)
+            {
+                struct ioctl_android_set_pointer_capture *req = (struct ioctl_android_set_pointer_capture *)buffer;
+                pointer_capture_client_fd = req->capture ? fd : -1;
+            }
             pthread_mutex_unlock( &dispatch_ioctl_lock );
         }
     }
@@ -1020,6 +1083,11 @@ static int looper_handle_client( int fd, int events, void *data )
         {
             pALooper_removeFd( looper, fd );
             close( fd );
+            if (fd == pointer_capture_client_fd)
+            {
+                pointer_capture_client_fd = -1;
+                notify_pointer_capture( looper_env, FALSE );
+            }
             if (fd == desktop_client_fd) /* our explorer process died */
                 _exit(0);
         }
@@ -1078,6 +1146,7 @@ void wine_init_jni( JNIEnv *env, jobject obj )
         abort();
     }
     pALooper_acquire( looper );
+    gamepad_host_init( looper, env );
 
     sockfd = socket( AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0 );
     if (sockfd < 0)
@@ -1599,6 +1668,16 @@ int ioctl_present_connect( HWND hwnd )
         return -1;
     }
     return fd;
+}
+
+int ioctl_set_pointer_capture( BOOL capture )
+{
+    struct ioctl_android_set_pointer_capture req;
+
+    req.hdr.hwnd = 0;
+    req.hdr.opengl = FALSE;
+    req.capture = capture;
+    return android_ioctl( IOCTL_SET_POINTER_CAPTURE, &req, sizeof(req), NULL, NULL, NULL );
 }
 
 void ANDROID_SetDesktopWindow( HWND hwnd )

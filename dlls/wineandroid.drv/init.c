@@ -312,6 +312,7 @@ static const struct user_driver_funcs android_drv_funcs =
     .pMapVirtualKeyEx = ANDROID_MapVirtualKeyEx,
     .pVkKeyScanEx = ANDROID_VkKeyScanEx,
     .pSetCursor = ANDROID_SetCursor,
+    .pClipCursor = ANDROID_ClipCursor,
     .pChangeDisplaySettings = ANDROID_ChangeDisplaySettings,
     .pUpdateDisplayDevices = ANDROID_UpdateDisplayDevices,
     .pCreateDesktop = ANDROID_CreateDesktop,
@@ -338,7 +339,11 @@ static const JNINativeMethod methods[] =
     { "wine_config_changed", "(I)V", config_changed },
     { "wine_surface_changed", "(ILandroid/view/Surface;Z)V", surface_changed },
     { "wine_motion_event", "(IIIIII)Z", motion_event },
+    { "wine_relative_motion_event", "(IIIIII)Z", relative_motion_event },
     { "wine_keyboard_event", "(IIII)Z", keyboard_event },
+    { "wine_gamepad_connect", "(IIIIIILjava/lang/String;)Z", gamepad_connect_jni },
+    { "wine_gamepad_disconnect", "(I)V", gamepad_disconnect_jni },
+    { "wine_gamepad_update", "(IIIIIIIIII)V", gamepad_update_jni },
     { "wine_init", "()V", wine_init_jni }
 };
 
