@@ -384,13 +384,13 @@ DECL_FUNCPTR( ASurfaceTransaction_setOnComplete );
 DECL_FUNCPTR( ASurfaceTransactionStats_getPreviousReleaseFenceFd );
 void (*pASurfaceTransaction_setEnableBackPressure)( ASurfaceTransaction *transaction, ASurfaceControl *surface_control, bool enable );
 
-static void load_android_libs(void)
+static void load_android_libs( BOOL host )
 {
-    void *libandroid, *liblog;
+    void *libnativewindow, *liblog;
 
-    if (!(libandroid = dlopen( "libandroid.so", RTLD_GLOBAL )))
+    if (!(libnativewindow = dlopen( "libnativewindow.so", RTLD_GLOBAL )))
     {
-        ERR( "failed to load libandroid.so: %s\n", dlerror() );
+        ERR( "failed to load libnativewindow.so: %s\n", dlerror() );
         abort();
         return;
     }
@@ -401,40 +401,54 @@ static void load_android_libs(void)
         return;
     }
     LOAD_FUNCPTR( liblog, __android_log_print );
-    LOAD_FUNCPTR( libandroid, ANativeWindow_fromSurface );
-    LOAD_FUNCPTR( libandroid, ANativeWindow_release );
-    LOAD_FUNCPTR( libandroid, AHardwareBuffer_describe );
-    LOAD_FUNCPTR( libandroid, AHardwareBuffer_acquire );
-    LOAD_FUNCPTR( libandroid, AHardwareBuffer_release );
-    LOAD_FUNCPTR( libandroid, AHardwareBuffer_lock );
-    LOAD_FUNCPTR( libandroid, AHardwareBuffer_unlock );
-    LOAD_FUNCPTR( libandroid, AHardwareBuffer_recvHandleFromUnixSocket );
-    LOAD_FUNCPTR( libandroid, AHardwareBuffer_sendHandleToUnixSocket );
-    LOAD_FUNCPTR( libandroid, ANativeWindowBuffer_getHardwareBuffer );
-    LOAD_FUNCPTR( libandroid, ALooper_acquire );
-    LOAD_FUNCPTR( libandroid, ALooper_forThread );
-    LOAD_FUNCPTR( libandroid, ALooper_addFd );
-    LOAD_FUNCPTR( libandroid, ALooper_removeFd );
-    LOAD_FUNCPTR( libandroid, ALooper_release );
-    LOAD_FUNCPTR( libandroid, ANativeWindow_acquire );
-    LOAD_FUNCPTR( libandroid, ANativeWindow_getWidth );
-    LOAD_FUNCPTR( libandroid, ANativeWindow_getHeight );
-    LOAD_FUNCPTR( libandroid, AHardwareBuffer_allocate );
-    LOAD_FUNCPTR( libandroid, AHardwareBuffer_isSupported );
-    LOAD_FUNCPTR( libandroid, ASurfaceControl_createFromWindow );
-    LOAD_FUNCPTR( libandroid, ASurfaceControl_acquire );
-    LOAD_FUNCPTR( libandroid, ASurfaceControl_release );
-    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_create );
-    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_delete );
-    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_apply );
-    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_reparent );
-    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setBuffer );
-    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setGeometry );
-    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setBufferTransparency );
-    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setVisibility );
-    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setOnComplete );
-    LOAD_FUNCPTR( libandroid, ASurfaceTransactionStats_getPreviousReleaseFenceFd );
-    pASurfaceTransaction_setEnableBackPressure = dlsym( libandroid, "ASurfaceTransaction_setEnableBackPressure" );
+    LOAD_FUNCPTR( libnativewindow, ANativeWindow_release );
+    LOAD_FUNCPTR( libnativewindow, AHardwareBuffer_describe );
+    LOAD_FUNCPTR( libnativewindow, AHardwareBuffer_acquire );
+    LOAD_FUNCPTR( libnativewindow, AHardwareBuffer_release );
+    LOAD_FUNCPTR( libnativewindow, AHardwareBuffer_lock );
+    LOAD_FUNCPTR( libnativewindow, AHardwareBuffer_unlock );
+    LOAD_FUNCPTR( libnativewindow, AHardwareBuffer_recvHandleFromUnixSocket );
+    LOAD_FUNCPTR( libnativewindow, AHardwareBuffer_sendHandleToUnixSocket );
+    LOAD_FUNCPTR( libnativewindow, ANativeWindowBuffer_getHardwareBuffer );
+    LOAD_FUNCPTR( libnativewindow, ANativeWindow_acquire );
+    LOAD_FUNCPTR( libnativewindow, ANativeWindow_getWidth );
+    LOAD_FUNCPTR( libnativewindow, ANativeWindow_getHeight );
+    LOAD_FUNCPTR( libnativewindow, AHardwareBuffer_allocate );
+    LOAD_FUNCPTR( libnativewindow, AHardwareBuffer_isSupported );
+
+    /* libandroid.so pulls in libandroid_runtime.so and the Android Java
+     * framework; only load it inside the JVM host process (JNI_OnLoad). */
+    if (host)
+    {
+        void *libandroid;
+
+        if (!(libandroid = dlopen( "libandroid.so", RTLD_GLOBAL )))
+        {
+            ERR( "failed to load libandroid.so: %s\n", dlerror() );
+            abort();
+            return;
+        }
+        LOAD_FUNCPTR( libandroid, ANativeWindow_fromSurface );
+        LOAD_FUNCPTR( libandroid, ALooper_acquire );
+        LOAD_FUNCPTR( libandroid, ALooper_forThread );
+        LOAD_FUNCPTR( libandroid, ALooper_addFd );
+        LOAD_FUNCPTR( libandroid, ALooper_removeFd );
+        LOAD_FUNCPTR( libandroid, ALooper_release );
+        LOAD_FUNCPTR( libandroid, ASurfaceControl_createFromWindow );
+        LOAD_FUNCPTR( libandroid, ASurfaceControl_acquire );
+        LOAD_FUNCPTR( libandroid, ASurfaceControl_release );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransaction_create );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransaction_delete );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransaction_apply );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransaction_reparent );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setBuffer );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setGeometry );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setBufferTransparency );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setVisibility );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setOnComplete );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransactionStats_getPreviousReleaseFenceFd );
+        pASurfaceTransaction_setEnableBackPressure = dlsym( libandroid, "ASurfaceTransaction_setEnableBackPressure" );
+    }
 }
 
 #undef DECL_FUNCPTR
@@ -444,7 +458,7 @@ NTSTATUS __wine_unix_lib_init(void)
 {
     pthread_mutexattr_t attr;
 
-    load_android_libs();
+    load_android_libs( FALSE );
 
     pthread_mutexattr_init( &attr );
     pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
@@ -460,7 +474,7 @@ jint JNI_OnLoad( JavaVM *vm, void *reserved )
     JNIEnv *env;
     jclass class;
 
-    load_android_libs();
+    load_android_libs( TRUE );
 
     if ((*vm)->AttachCurrentThread( vm, &env, NULL ) != JNI_OK) return JNI_ERR;
     if (!(class = (*env)->FindClass( env, WINE_JAVA_CLASS ))) return JNI_ERR;
