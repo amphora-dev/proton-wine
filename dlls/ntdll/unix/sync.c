@@ -2459,7 +2459,7 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
         {
             NTSTATUS ret = fsync_wait_objects( 0, NULL, TRUE, TRUE, timeout );
             if (ret != STATUS_NOT_IMPLEMENTED)
-                return ret;
+                return ret == STATUS_TIMEOUT ? STATUS_SUCCESS : ret;
         }
         /* Since server_wait will result in an unconditional implicit yield,
            we never return STATUS_NO_YIELD_PERFORMED */
