@@ -150,8 +150,9 @@ enum present_message_type
 
 enum present_flags
 {
-    PRESENT_OPAQUE = 1,  /* the alpha channel means nothing */
-    PRESENT_FIFO   = 2,  /* show every frame, in order */
+    PRESENT_OPAQUE          = 1,  /* the alpha channel means nothing */
+    PRESENT_FIFO            = 2,  /* show every frame, in order */
+    PRESENT_RELEASE_DISPLAY = 4,  /* PRESENT_RELEASE carries a compositor display retirement fence */
 };
 
 struct present_message

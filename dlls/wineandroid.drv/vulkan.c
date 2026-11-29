@@ -100,6 +100,7 @@ static PFN_vkEnumerateInstanceExtensionProperties host_vkEnumerateInstanceExtens
 static PFN_vkCreateInstance host_vkCreateInstance;
 static PFN_vkEnumerateDeviceExtensionProperties host_vkEnumerateDeviceExtensionProperties;
 static PFN_vkCreateDevice host_vkCreateDevice;
+static PFN_vkGetPhysicalDeviceProperties host_vkGetPhysicalDeviceProperties;
 
 #define HOST_DEVICE_FUNCS \
     USE_FUNC(vkAllocateMemory) \
@@ -120,6 +121,7 @@ struct device
 {
     struct list     entry;
     VkDevice        handle;
+    uint32_t        vendor_id;
     pthread_mutex_t present_lock;
     VkSemaphore     present_done;   /* signaled by the submit a present makes, exported as a sync file */
 #define USE_FUNC(name) PFN_##name p_##name;
@@ -144,6 +146,7 @@ struct image
     VkDeviceMemory   memory;
     enum image_state state;
     int              release_fence;
+    BOOL             display_fence;
 };
 
 struct swapchain;
@@ -629,6 +632,8 @@ static VkResult android_vkCreateInstance( const VkInstanceCreateInfo *create_inf
     /* a HAL module has no vkGetDeviceProcAddr to export: it is an instance function like any other */
     if (!res && hal_module && !hal_vkGetDeviceProcAddr)
         hal_vkGetDeviceProcAddr = (void *)host_vkGetInstanceProcAddr( *instance, "vkGetDeviceProcAddr" );
+    if (!res && !host_vkGetPhysicalDeviceProperties)
+        host_vkGetPhysicalDeviceProperties = (void *)host_vkGetInstanceProcAddr( *instance, "vkGetPhysicalDeviceProperties" );
     return res;
 }
 
@@ -691,6 +696,12 @@ static VkResult android_vkCreateDevice( VkPhysicalDevice physical_device, const 
 
     if (!(device = calloc( 1, sizeof(*device) ))) goto failed;
     device->handle = *ret;
+    if (host_vkGetPhysicalDeviceProperties)
+    {
+        VkPhysicalDeviceProperties props;
+        host_vkGetPhysicalDeviceProperties( physical_device, &props );
+        device->vendor_id = props.vendorID;
+    }
 #define USE_FUNC(name) \
     if (!(device->p_##name = (void *)host_vkGetDeviceProcAddr( device->handle, #name ))) \
     { \
@@ -759,6 +770,22 @@ static const VkPresentModeKHR present_modes[] =
 #define SWAPCHAIN_BUFFER_USAGE (AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | \
                                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | \
                                 AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY)
+
+/* Qualcomm gralloc GRALLOC_USAGE_PRIVATE_ALLOC_UBWC (bit 28 = VENDOR_0): enables UBWC
+ * compression so Snapdragon DPU inline rotation (ROT_90) can scan out fullscreen 720p+
+ * layers via HWC DEVICE composition without falling back to CLIENT GPU composition. */
+#define QCOM_VENDOR_ID         0x5143u
+#define QCOM_USAGE_ALLOC_UBWC  (1ULL << 28)
+
+static uint64_t swapchain_buffer_usage( const struct device *device )
+{
+    uint64_t usage = SWAPCHAIN_BUFFER_USAGE;
+    const char *env = getenv( "WINE_ANDROID_SWAPCHAIN_UBWC" );
+
+    if (device && device->vendor_id == QCOM_VENDOR_ID && (!env || atoi( env ) != 0))
+        usage |= QCOM_USAGE_ALLOC_UBWC;
+    return usage;
+}
 
 static uint32_t buffer_format( VkFormat format )
 {
@@ -1022,6 +1049,7 @@ static BOOL read_releases( struct surface *surface )
                 if (image->state != IMAGE_PRESENTED) break;
                 image->state = IMAGE_FREE;
                 image->release_fence = fd;
+                image->display_fence = (msg.flags & PRESENT_RELEASE_DISPLAY) != 0;
                 fd = -1;
                 break;
             }
@@ -1094,7 +1122,7 @@ static VkResult create_image( struct swapchain *swapchain, struct image *image, 
         .height = info->imageExtent.height,
         .layers = 1,
         .format = buffer_format( info->imageFormat ),
-        .usage = SWAPCHAIN_BUFFER_USAGE,
+        .usage = swapchain_buffer_usage( swapchain->device ),
     };
     struct device *device = swapchain->device;
     const VkBaseInStructure *chained;
@@ -1105,7 +1133,13 @@ static VkResult create_image( struct swapchain *swapchain, struct image *image, 
     image->release_fence = -1;
     image->state = IMAGE_FREE;
 
-    if ((ret = pAHardwareBuffer_allocate( &desc, &image->buffer )))
+    if ((ret = pAHardwareBuffer_allocate( &desc, &image->buffer )) && (desc.usage & QCOM_USAGE_ALLOC_UBWC))
+    {
+        WARN( "AHardwareBuffer_allocate with UBWC failed (%d), retrying linear\n", ret );
+        desc.usage &= ~QCOM_USAGE_ALLOC_UBWC;
+        ret = pAHardwareBuffer_allocate( &desc, &image->buffer );
+    }
+    if (ret)
     {
         ERR( "AHardwareBuffer_allocate %ux%u format %#x failed: %d\n", desc.width, desc.height, desc.format, ret );
         image->buffer = NULL;
@@ -1188,11 +1222,12 @@ static VkResult android_vkCreateSwapchainKHR( VkDevice handle, const VkSwapchain
     swapchain->device = device;
     swapchain->surface = surface;
     swapchain->extent = info->imageExtent;
-    /* Showing only the newest frame takes one image more than the surface's minimum: one on screen
-     * until the next takes its place, one with the compositor, one waiting in the host, and one for
-     * the application to draw, or it waits for the compositor after all. */
+    /* Showing only the newest frame under direct hardware scanout needs six images: two with the
+     * compositor (on screen and in flight), up to two recently retired with unsignaled display
+     * fences across a two-VSync DPU pipeline, one waiting in the host, and one for the application
+     * to draw without stalling on a display fence. */
     fifo = shows_every_frame( info->presentMode );
-    swapchain->count = min( max( info->minImageCount, fifo ? 3 : 4 ), PRESENT_MAX_IMAGES );
+    swapchain->count = min( max( info->minImageCount, fifo ? 3 : 6 ), PRESENT_MAX_IMAGES );
     for (i = 0; i < swapchain->count && !res; i++) res = create_image( swapchain, &swapchain->images[i], info );
     if (res) goto failed;
 
@@ -1310,12 +1345,23 @@ static VkResult signal_acquire( struct device *device, int fence, VkSemaphore se
     return res;
 }
 
+static BOOL fence_signaled( int fd )
+{
+    struct pollfd pfd;
+
+    if (fd < 0) return TRUE;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    return poll( &pfd, 1, 0 ) > 0;
+}
+
 static VkResult acquire_image( struct device *device, struct swapchain *swapchain, uint64_t timeout,
                                VkSemaphore semaphore, VkFence fence, uint32_t *index )
 {
     struct surface *surface = swapchain->surface;
     struct timespec start, now;
-    uint32_t i;
+    uint32_t i, chosen;
 
     clock_gettime( CLOCK_MONOTONIC, &start );
     for (;;)
@@ -1329,16 +1375,34 @@ static VkResult acquire_image( struct device *device, struct swapchain *swapchai
         else if (!read_releases( surface )) res = VK_ERROR_SURFACE_LOST_KHR;
         else
         {
-            for (i = 0; i < swapchain->count; i++) if (swapchain->images[i].state == IMAGE_FREE) break;
-            if (i < swapchain->count)
+            uint32_t best_tier = 3;
+
+            chosen = swapchain->count;
+            for (i = 0; i < swapchain->count; i++)
             {
-                struct image *image = &swapchain->images[i];
+                uint32_t tier;
+
+                if (swapchain->images[i].state != IMAGE_FREE) continue;
+                if (fence_signaled( swapchain->images[i].release_fence )) tier = 0;
+                else if (!swapchain->images[i].display_fence) tier = 1;
+                else tier = 2;
+                if (tier < best_tier)
+                {
+                    best_tier = tier;
+                    chosen = i;
+                    if (!tier) break;
+                }
+            }
+            if (chosen < swapchain->count)
+            {
+                struct image *image = &swapchain->images[chosen];
                 int release_fence = image->release_fence;
 
                 image->release_fence = -1;
+                image->display_fence = FALSE;
                 image->state = IMAGE_ACQUIRED;
                 pthread_mutex_unlock( &surface->lock );
-                *index = i;
+                *index = chosen;
                 return signal_acquire( device, release_fence, semaphore, fence );
             }
             /* our own descriptor: the surface's may be closed, and its number reused, while we wait */
