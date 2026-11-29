@@ -1702,7 +1702,18 @@ size_t server_init_process(void)
             if (reply->inproc_device == FSYNC_USED_BY_SERVER)
             {
                 inproc_device_fd = FSYNC_USED_BY_SERVER;
+#ifdef __ANDROID__
+                {
+                    int fsync_shm_fd, fsync_wtab_fd;
+                    fsync_shm_fd = wine_server_receive_fd( &handle );
+                    assert( handle == FSYNC_USED_BY_SERVER );
+                    fsync_wtab_fd = wine_server_receive_fd( &handle );
+                    assert( handle == FSYNC_USED_BY_SERVER + 1 );
+                    fsync_init( pid, fsync_shm_fd, fsync_wtab_fd );
+                }
+#else
                 fsync_init( pid );
+#endif
             }
             else if (reply->inproc_device)
             {

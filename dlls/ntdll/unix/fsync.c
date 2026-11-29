@@ -54,6 +54,9 @@
 
 #include "unix_private.h"
 #include "fsync.h"
+#ifdef __ANDROID__
+# include "wine/fsync_wtab.h"
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(fsync);
 
@@ -62,13 +65,20 @@ WINE_DEFAULT_DEBUG_CHANNEL(fsync);
 
 int fsync_enabled;
 
-#ifdef __ANDROID__
-/* Bionic has no POSIX shared memory. fsync stays off on Android until it
- * shares its memory through an fd passed by the server instead of a name. */
-static inline int shm_open( const char *name, int flags, mode_t mode ) { errno = ENOSYS; return -1; }
-static inline int shm_unlink( const char *name ) { errno = ENOSYS; return -1; }
-#endif
 static int current_pid;
+#ifdef __ANDROID__
+static int wtab_fd = -1;
+static struct fsync_wtab *wtab;
+#ifndef FUTEX_WAIT_BITSET
+# define FUTEX_WAIT_BITSET 9
+#endif
+#ifndef FUTEX_CLOCK_REALTIME
+# define FUTEX_CLOCK_REALTIME 256
+#endif
+#ifndef FUTEX_BITSET_MATCH_ANY
+# define FUTEX_BITSET_MATCH_ANY 0xffffffff
+#endif
+#endif
 
 /* futex_waitv interface */
 
@@ -123,6 +133,13 @@ static void get_wait_end_time( const LARGE_INTEGER **timeout, struct timespec64 
         *clock_id = CLOCK_MONOTONIC;
     }
 
+    if (nt_end <= (ULONGLONG)SECS_1601_TO_1970 * TICKSPERSEC)
+    {
+        end->tv_sec = 0;
+        end->tv_nsec = 0;
+        return;
+    }
+
     nt_end -= SECS_1601_TO_1970 * TICKSPERSEC;
     end->tv_sec = nt_end / (ULONGLONG)TICKSPERSEC;
     end->tv_nsec = (nt_end % TICKSPERSEC) * 100;
@@ -145,7 +162,166 @@ static void simulate_sched_quantum(void)
     usleep(0);
 }
 
-static inline int futex_wait_multiple( const struct futex_waitv *futexes,
+#ifdef __ANDROID__
+static inline int futex_wait_bitset( void *addr, uint32_t val,
+        const struct timespec64 *end, clockid_t clock_id )
+{
+    int op = FUTEX_WAIT_BITSET;
+    struct timespec ts;
+
+    if (end)
+    {
+        if (clock_id == CLOCK_REALTIME) op |= FUTEX_CLOCK_REALTIME;
+        ts.tv_sec = end->tv_sec;
+        ts.tv_nsec = end->tv_nsec;
+        return syscall( __NR_futex, addr, op, val, &ts, NULL, FUTEX_BITSET_MATCH_ANY );
+    }
+    return syscall( __NR_futex, addr, op, val, NULL, NULL, FUTEX_BITSET_MATCH_ANY );
+}
+
+static int fsync_wt_alloc_slot(void)
+{
+    struct ntdll_thread_data *data = ntdll_get_thread_data();
+    uint64_t owner;
+    unsigned int start, i;
+
+    if (data->fsync_wtab_slot >= 0) return data->fsync_wtab_slot;
+    if (!wtab) return -1;
+
+    owner = ((uint64_t)(uint32_t)current_pid << 32) | (uint32_t)GetCurrentThreadId();
+    start = ((uint32_t)GetCurrentThreadId() * 2654435761u) & (FSYNC_WT_SLOTS - 1);
+    for (i = 0; i < FSYNC_WT_SLOTS; ++i)
+    {
+        unsigned int s = (start + i) & (FSYNC_WT_SLOTS - 1);
+        uint64_t expected = 0;
+        if (__atomic_load_n( &wtab->slots[s].owner, __ATOMIC_RELAXED ) == 0 &&
+            __atomic_compare_exchange_n( &wtab->slots[s].owner, &expected, owner,
+                                         0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+        {
+            data->fsync_wtab_slot = (int)s;
+            return (int)s;
+        }
+    }
+    return -1;
+}
+
+static int fsync_wt_fallback_poll( const struct timespec64 *end, clockid_t clock_id )
+{
+    struct timespec now, target;
+    clockid_t clk = end ? clock_id : CLOCK_MONOTONIC;
+    struct timespec64 t64;
+    int dummy = 0;
+
+    clock_gettime( clk, &now );
+    target.tv_sec = now.tv_sec;
+    target.tv_nsec = now.tv_nsec + 1000000L; /* +1 ms */
+    if (target.tv_nsec >= 1000000000L)
+    {
+        target.tv_sec += 1;
+        target.tv_nsec -= 1000000000L;
+    }
+    if (end && (end->tv_sec < target.tv_sec ||
+                (end->tv_sec == target.tv_sec && end->tv_nsec <= target.tv_nsec)))
+    {
+        int ret = futex_wait_bitset( &dummy, 0, end, clock_id );
+        if (ret == -1 && errno == ETIMEDOUT) return -1;
+        errno = EAGAIN;
+        return -1;
+    }
+    t64.tv_sec = target.tv_sec;
+    t64.tv_nsec = target.tv_nsec;
+    futex_wait_bitset( &dummy, 0, &t64, clk );
+    errno = EAGAIN;
+    return -1;
+}
+
+static int futex_wait_multiple( const struct futex_waitv *futexes, const unsigned int *idxs,
+        int count, const struct timespec64 *end, clockid_t clock_id )
+{
+    struct ntdll_thread_data *data;
+    unsigned int buckets[MAXIMUM_WAIT_OBJECTS + 1];
+    unsigned int word;
+    uint64_t bit;
+    uint32_t seq0;
+    int slot, nbuckets = 0, i, k, ret, saved_errno;
+
+    if (count == 1)
+    {
+        ret = futex_wait_bitset( u64_to_ptr( futexes[0].uaddr ), (uint32_t)futexes[0].val, end, clock_id );
+        if (ret == 0) return 0;
+        if (errno == ETIMEDOUT) return -1;
+        errno = EAGAIN;
+        return -1;
+    }
+
+    data = ntdll_get_thread_data();
+    if (data->fsync_wtab_in_use) return fsync_wt_fallback_poll( end, clock_id );
+    if ((slot = fsync_wt_alloc_slot()) < 0) return fsync_wt_fallback_poll( end, clock_id );
+
+    /* Deduplicate target buckets; skip shm_idx == 0 (e.g. dummy_futex stack placeholder). */
+    for (i = 0; i < count; ++i)
+    {
+        unsigned int b;
+        int dup = 0;
+        if (!idxs[i]) continue;
+        b = fsync_wt_bucket( idxs[i] );
+        for (k = 0; k < nbuckets; ++k)
+        {
+            if (buckets[k] == b) { dup = 1; break; }
+        }
+        if (!dup) buckets[nbuckets++] = b;
+    }
+    if (!nbuckets) return fsync_wt_fallback_poll( end, clock_id );
+
+    word = (unsigned int)slot >> 6;
+    bit = (uint64_t)1 << (slot & 63);
+
+    data->fsync_wtab_in_use = 1;
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+
+    /* T6 Dekker protocol:
+     * 1. Snapshot slot sequence counter
+     * 2. Publish waiter bit in all deduplicated buckets (SEQ_CST)
+     * 3. Full barrier before rechecking every target futex word
+     * 4. Sleep on slot.futex with FUTEX_WAIT_BITSET if all still match */
+    seq0 = __atomic_load_n( &wtab->slots[slot].futex, __ATOMIC_ACQUIRE );
+    for (k = 0; k < nbuckets; ++k)
+        __atomic_fetch_or( &wtab->buckets[buckets[k]][word], bit, __ATOMIC_SEQ_CST );
+    __atomic_thread_fence( __ATOMIC_SEQ_CST );
+
+    for (i = 0; i < count; ++i)
+    {
+        int *addr = u64_to_ptr( futexes[i].uaddr );
+        if (__atomic_load_n( addr, __ATOMIC_ACQUIRE ) != (int)futexes[i].val)
+        {
+            for (k = 0; k < nbuckets; ++k)
+                __atomic_fetch_and( &wtab->buckets[buckets[k]][word], ~bit, __ATOMIC_RELEASE );
+            __atomic_signal_fence( __ATOMIC_SEQ_CST );
+            data->fsync_wtab_in_use = 0;
+            errno = EAGAIN;
+            return -1;
+        }
+    }
+
+    ret = futex_wait_bitset( &wtab->slots[slot].futex, seq0, end, clock_id );
+    saved_errno = errno;
+
+    for (k = 0; k < nbuckets; ++k)
+        __atomic_fetch_and( &wtab->buckets[buckets[k]][word], ~bit, __ATOMIC_RELEASE );
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    data->fsync_wtab_in_use = 0;
+
+    if (ret == 0) return 0;
+    if (saved_errno == ETIMEDOUT)
+    {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    errno = EAGAIN;
+    return -1;
+}
+#else
+static inline int futex_wait_multiple( const struct futex_waitv *futexes, const unsigned int *idxs,
         int count, const struct timespec64 *end, clockid_t clock_id )
 {
    if (end)
@@ -153,15 +329,25 @@ static inline int futex_wait_multiple( const struct futex_waitv *futexes,
    else
         return syscall( __NR_futex_waitv, futexes, count, 0, NULL, 0 );
 }
+#endif
 
 static inline int futex_wake( int *addr, int val )
 {
     return syscall( __NR_futex, addr, 1, val, NULL, 0, 0 );
 }
 
+static inline void fsync_wake( unsigned int shm_idx, int *addr )
+{
+    futex_wake( addr, INT_MAX );
+#ifdef __ANDROID__
+    fsync_wt_wake_bucket( wtab, shm_idx );
+#endif
+}
+
 struct fsync
 {
     enum fsync_type type;
+    unsigned int shm_idx;
     void *shm;              /* pointer to shm section */
 };
 
@@ -192,7 +378,9 @@ struct mutex
 };
 C_ASSERT(sizeof(struct mutex) == 16);
 
+#ifndef __ANDROID__
 static char shm_name[29];
+#endif
 static int shm_fd;
 static volatile void *shm_addrs[8192];
 
@@ -292,23 +480,6 @@ static void grab_object( struct fsync *obj )
     __atomic_add_fetch( &shm[2], 1, __ATOMIC_SEQ_CST );
 }
 
-static unsigned int shm_index_from_shm( char *shm )
-{
-    unsigned int i, idx_offset;
-
-    for (i = 0; i < ARRAY_SIZE(shm_addrs); ++i)
-    {
-        if (shm >= (char *)shm_addrs[i] && shm < (char *)shm_addrs[i] + FSYNC_SHM_PAGE_SIZE)
-        {
-            idx_offset = (shm - (char *)shm_addrs[i]) / 16;
-            return i * (FSYNC_SHM_PAGE_SIZE / 16) + idx_offset;
-        }
-    }
-
-    ERR( "Index for shm %p not found.\n", shm );
-    return ~0u;
-}
-
 static void put_object( struct fsync *obj )
 {
     int *shm = obj->shm;
@@ -318,11 +489,10 @@ static void put_object( struct fsync *obj )
         /* We are holding the last reference, it should be released on server so shm idx get freed. */
         SERVER_START_REQ( fsync_free_shm_idx )
         {
-            req->shm_idx = shm_index_from_shm( obj->shm );
+            req->shm_idx = obj->shm_idx;
             wine_server_call( req );
         }
         SERVER_END_REQ;
-        shm_index_from_shm( obj->shm );
     }
     else
     {
@@ -351,6 +521,7 @@ again:
     if (!cache.type || !cache.shm_idx) return FALSE;
 
     obj->type = cache.type;
+    obj->shm_idx = cache.shm_idx;
     obj->shm = get_shm( cache.shm_idx );
     grab_object( obj );
     if (((int *)obj->shm)[2] < 2 ||
@@ -415,6 +586,7 @@ static NTSTATUS get_object( HANDLE handle, struct fsync *obj )
     TRACE("Got shm index %d for handle %p.\n", shm_idx, handle);
 
     obj->type = type;
+    obj->shm_idx = shm_idx;
     obj->shm = get_shm( shm_idx );
     /* get_fsync_idx server request increments shared mem refcount, so not grabbing object here. */
     return ret;
@@ -457,6 +629,27 @@ NTSTATUS fsync_close( HANDLE handle )
     return STATUS_INVALID_HANDLE;
 }
 
+#ifdef __ANDROID__
+void fsync_init( DWORD pid, int shm_fd_in, int wtab_fd_in )
+{
+    fsync_enabled = 1;
+    shm_fd = shm_fd_in;
+    wtab_fd = wtab_fd_in;
+    if (shm_fd < 0 || wtab_fd < 0)
+    {
+        ERR("Invalid fsync memfds (%d, %d).\n", shm_fd, wtab_fd);
+        exit(1);
+    }
+    wtab = mmap( NULL, sizeof(struct fsync_wtab), PROT_READ | PROT_WRITE, MAP_SHARED, wtab_fd, 0 );
+    if (wtab == MAP_FAILED)
+    {
+        ERR("Failed to map fsync wait table: %s\n", strerror( errno ));
+        exit(1);
+    }
+    current_pid = pid;
+    assert( current_pid );
+}
+#else
 void fsync_init( DWORD pid )
 {
     struct stat st;
@@ -491,6 +684,22 @@ void fsync_init( DWORD pid )
     current_pid = pid;
     assert( current_pid );
 }
+#endif
+
+void fsync_thread_exit(void)
+{
+#ifdef __ANDROID__
+    struct ntdll_thread_data *data = ntdll_get_thread_data();
+    int slot = data->fsync_wtab_slot;
+
+    if (slot >= 0)
+    {
+        data->fsync_wtab_slot = -1;
+        data->fsync_wtab_in_use = 0;
+        fsync_wt_release_slot( wtab, slot );
+    }
+#endif
+}
 
 NTSTATUS fsync_release_semaphore( HANDLE handle, ULONG count, ULONG *prev )
 {
@@ -514,7 +723,7 @@ NTSTATUS fsync_release_semaphore( HANDLE handle, ULONG count, ULONG *prev )
 
     if (prev) *prev = current;
 
-    futex_wake( &semaphore->count, INT_MAX );
+    fsync_wake( obj.shm_idx, &semaphore->count );
 
     put_object( &obj );
     return STATUS_SUCCESS;
@@ -554,7 +763,7 @@ NTSTATUS fsync_set_event( HANDLE handle, LONG *prev )
     }
 
     if (!(current = __atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST )))
-        futex_wake( &event->signaled, INT_MAX );
+        fsync_wake( obj.shm_idx, &event->signaled );
 
     if (prev) *prev = current;
 
@@ -613,7 +822,7 @@ NTSTATUS fsync_pulse_event( HANDLE handle, LONG *prev )
      * Unfortunately we can't really do much better. Fortunately this is rarely
      * used (and publicly deprecated). */
     if (!(current = __atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST )))
-        futex_wake( &event->signaled, INT_MAX );
+        fsync_wake( obj.shm_idx, &event->signaled );
 
     /* Try to give other threads a chance to wake up. Hopefully erring on this
      * side is the better thing to do... */
@@ -664,7 +873,7 @@ NTSTATUS fsync_release_mutex( HANDLE handle, LONG *prev )
     if (!--mutex->count)
     {
         __atomic_store_n( &mutex->tid, 0, __ATOMIC_SEQ_CST );
-        futex_wake( &mutex->tid, INT_MAX );
+        fsync_wake( obj.shm_idx, &mutex->tid );
     }
 
     put_object( &obj );
@@ -707,13 +916,16 @@ static inline void try_yield_to_waiters( int prev_pid )
         usleep(0);
 }
 
-static NTSTATUS do_single_wait( int *addr, int val, const struct timespec64 *end, clockid_t clock_id,
+static NTSTATUS do_single_wait( int *addr, unsigned int shm_idx, int val,
+                                const struct timespec64 *end, clockid_t clock_id,
                                 BOOLEAN alertable )
 {
     struct futex_waitv futexes[2];
+    unsigned int idxs[2];
     int ret;
 
     futex_vector_set( &futexes[0], addr, val );
+    idxs[0] = shm_idx;
 
     if (alertable)
     {
@@ -723,15 +935,16 @@ static NTSTATUS do_single_wait( int *addr, int val, const struct timespec64 *end
             return STATUS_USER_APC;
 
         futex_vector_set( &futexes[1], apc_futex, 0 );
+        idxs[1] = ntdll_get_thread_data()->fsync_apc_idx;
 
-        ret = futex_wait_multiple( futexes, 2, end, clock_id );
+        ret = futex_wait_multiple( futexes, idxs, 2, end, clock_id );
 
         if (__atomic_load_n( apc_futex, __ATOMIC_SEQ_CST ))
             return STATUS_USER_APC;
     }
     else
     {
-        ret = futex_wait_multiple( futexes, 1, end, clock_id );
+        ret = futex_wait_multiple( futexes, idxs, 1, end, clock_id );
     }
 
     if (!ret)
@@ -759,6 +972,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
 #define CURRENT_TID (current_tid ? current_tid : (current_tid = GetCurrentThreadId()))
 
     struct futex_waitv futexes[MAXIMUM_WAIT_OBJECTS + 1];
+    unsigned int idxs[MAXIMUM_WAIT_OBJECTS + 1];
     struct fsync objs[MAXIMUM_WAIT_OBJECTS];
     int prev_pids[MAXIMUM_WAIT_OBJECTS];
     int has_fsync = 0, has_server = 0;
@@ -779,6 +993,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
         {
             struct event *apc_event = get_shm( idx );
             ntdll_get_thread_data()->fsync_apc_futex = &apc_event->signaled;
+            ntdll_get_thread_data()->fsync_apc_idx = idx;
         }
     }
 
@@ -795,6 +1010,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
         else if (ret == STATUS_NOT_IMPLEMENTED)
         {
             objs[i].type = 0;
+            objs[i].shm_idx = 0;
             objs[i].shm = NULL;
             has_server = 1;
         }
@@ -856,6 +1072,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
                             }
                         }
                         futex_vector_set( &futexes[i], &semaphore->count, 0 );
+                        idxs[i] = obj->shm_idx;
                         break;
                     }
                     case FSYNC_MUTEX:
@@ -897,6 +1114,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
                             __sync_val_compare_and_swap( &mutex->last_pid, 0, current_pid );
                         }
                         futex_vector_set( &futexes[i], &mutex->tid, tid );
+                        idxs[i] = obj->shm_idx;
                         break;
                     }
                     case FSYNC_AUTO_EVENT:
@@ -918,6 +1136,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
                             return i;
                         }
                         futex_vector_set( &futexes[i], &event->signaled, 0 );
+                        idxs[i] = obj->shm_idx;
                         break;
                     }
                     case FSYNC_MANUAL_EVENT:
@@ -937,6 +1156,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
                             return i;
                         }
                         futex_vector_set( &futexes[i], &event->signaled, 0 );
+                        idxs[i] = obj->shm_idx;
                         break;
                     }
                     default:
@@ -948,12 +1168,14 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
                 {
                     /* Avoid breaking things entirely. */
                     futex_vector_set( &futexes[i], &dummy_futex, dummy_futex );
+                    idxs[i] = 0;
                 }
             }
 
             if (alertable)
             {
                 /* We already checked if it was signaled; don't bother doing it again. */
+                idxs[i] = ntdll_get_thread_data()->fsync_apc_idx;
                 futex_vector_set( &futexes[i++], ntdll_get_thread_data()->fsync_apc_futex, 0 );
             }
             waitcount = i;
@@ -972,7 +1194,7 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
                 return STATUS_TIMEOUT;
             }
 
-            ret = futex_wait_multiple( futexes, waitcount, timeout ? &end : NULL, clock_id );
+            ret = futex_wait_multiple( futexes, idxs, waitcount, timeout ? &end : NULL, clock_id );
 
             /* FUTEX_WAIT_MULTIPLE can succeed or return -EINTR, -EAGAIN,
              * -EFAULT/-EACCES, -ETIMEDOUT. In the first three cases we need to
@@ -1035,7 +1257,7 @@ tryagain:
 
                     while ((current = __atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST )))
                     {
-                        status = do_single_wait( &mutex->tid, current, timeout ? &end : NULL, clock_id, alertable );
+                        status = do_single_wait( &mutex->tid, obj->shm_idx, current, timeout ? &end : NULL, clock_id, alertable );
                         if (status != STATUS_PENDING)
                             break;
                     }
@@ -1047,7 +1269,7 @@ tryagain:
 
                     while (!__atomic_load_n( &event->signaled, __ATOMIC_SEQ_CST ))
                     {
-                        status = do_single_wait( &event->signaled, 0, timeout ? &end : NULL, clock_id, alertable );
+                        status = do_single_wait( &event->signaled, obj->shm_idx, 0, timeout ? &end : NULL, clock_id, alertable );
                         if (status != STATUS_PENDING)
                             break;
                     }
@@ -1172,12 +1394,14 @@ tooslow:
                      * mutexes, but fixing it is probably more trouble than
                      * it's worth. */
                     __atomic_store_n( &mutex->tid, 0, __ATOMIC_SEQ_CST );
+                    fsync_wake( obj->shm_idx, &mutex->tid );
                     break;
                 }
                 case FSYNC_SEMAPHORE:
                 {
                     struct semaphore *semaphore = obj->shm;
                     __sync_fetch_and_add( &semaphore->count, 1 );
+                    fsync_wake( obj->shm_idx, &semaphore->count );
                     break;
                 }
                 case FSYNC_AUTO_EVENT:
@@ -1185,6 +1409,7 @@ tooslow:
                 {
                     struct event *event = obj->shm;
                     __atomic_store_n( &event->signaled, 1, __ATOMIC_SEQ_CST );
+                    fsync_wake( obj->shm_idx, &event->signaled );
                     break;
                 }
                 default:

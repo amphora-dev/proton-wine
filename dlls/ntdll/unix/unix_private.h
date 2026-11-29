@@ -117,6 +117,9 @@ struct ntdll_thread_data
     void                     *param;         /* thread entry point parameter */
     void                     *jmp_buf;       /* setjmp buffer for exception handling */
     int                      *fsync_apc_futex;
+    unsigned int              fsync_apc_idx;
+    int                       fsync_wtab_slot;
+    int                       fsync_wtab_in_use;
 };
 
 C_ASSERT( sizeof(struct ntdll_thread_data) <= sizeof(((TEB *)0)->GdiTebBatch) );
