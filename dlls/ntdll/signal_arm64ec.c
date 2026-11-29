@@ -810,6 +810,63 @@ NTSTATUS SYSCALL_API NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, 
     return syscall_NtRaiseException( rec, &arm_ctx, first_chance );
 }
 
+static BOOL untrap_fex_rwx_range( void *buffer, SIZE_T length )
+{
+    char *p, *end;
+    BOOL untrapped = FALSE;
+
+    if (!buffer || !length) return FALSE;
+    p = (char *)((ULONG_PTR)buffer & ~(ULONG_PTR)0xfff);
+    end = (char *)buffer + length;
+    if (end < (char *)buffer) return FALSE;
+
+    while (p < end)
+    {
+        MEMORY_BASIC_INFORMATION mbi;
+        char *region_end, *limit;
+        ULONG prot;
+
+        if (NtQueryVirtualMemory( GetCurrentProcess(), p, MemoryBasicInformation,
+                                  &mbi, sizeof(mbi), NULL ))
+            return FALSE;
+        if (mbi.State != MEM_COMMIT) return FALSE;
+        region_end = (char *)mbi.BaseAddress + mbi.RegionSize;
+        if (region_end <= p) return FALSE;
+        limit = region_end < end ? region_end : end;
+        prot = mbi.Protect & 0xff;
+
+        if (prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+            prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY)
+        {
+            p = region_end;
+            continue;
+        }
+        if (prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE) return FALSE;
+
+        /* FEX write-protects translated RWX code pages as PAGE_EXECUTE_READ; an atomic
+         * no-op write fault lets FEX invalidate its JIT cache and restore RWX without
+         * losing genuine access violations on non-RWX code pages. */
+        while (p < limit)
+        {
+            BOOL faulted = FALSE;
+
+            __TRY
+            {
+                __sync_fetch_and_or( (volatile char *)p, 0 );
+            }
+            __EXCEPT_ALL
+            {
+                faulted = TRUE;
+            }
+            __ENDTRY
+            if (faulted) return FALSE;
+            untrapped = TRUE;
+            p += 0x1000;
+        }
+    }
+    return untrapped;
+}
+
 NTSTATUS SYSCALL_API NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
                                  IO_STATUS_BLOCK *io, void *buffer, ULONG length,
                                  LARGE_INTEGER *offset, ULONG *key )
@@ -822,6 +879,11 @@ NTSTATUS SYSCALL_API NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
         leave_syscall_callback();
     }
     status = syscall_NtReadFile( handle, event, apc, apc_user, io, buffer, length, offset, key );
+    if ((status == STATUS_ACCESS_VIOLATION || status == STATUS_INVALID_USER_BUFFER) &&
+        untrap_fex_rwx_range( buffer, length ))
+    {
+        status = syscall_NtReadFile( handle, event, apc, apc_user, io, buffer, length, offset, key );
+    }
     if (pBTCpu64NotifyReadFile && enter_syscall_callback())
     {
         pBTCpu64NotifyReadFile( handle, buffer, length, TRUE, status );

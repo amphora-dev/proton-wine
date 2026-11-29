@@ -28,6 +28,7 @@
 #include "winternl.h"
 #include "winioctl.h"
 #include "wow64_private.h"
+#include "wine/exception.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wow);
@@ -663,6 +664,62 @@ NTSTATUS WINAPI wow64_NtQueryVolumeInformationFile( UINT *args )
 /**********************************************************************
  *           wow64_NtReadFile
  */
+#ifdef __aarch64__
+static BOOL untrap_fex_rwx_range( void *buffer, SIZE_T length )
+{
+    char *p, *end;
+    BOOL untrapped = FALSE;
+
+    if (!buffer || !length) return FALSE;
+    p = (char *)((ULONG_PTR)buffer & ~(ULONG_PTR)0xfff);
+    end = (char *)buffer + length;
+    if (end < (char *)buffer) return FALSE;
+
+    while (p < end)
+    {
+        MEMORY_BASIC_INFORMATION mbi;
+        char *region_end, *limit;
+        ULONG prot;
+
+        if (NtQueryVirtualMemory( GetCurrentProcess(), p, MemoryBasicInformation,
+                                  &mbi, sizeof(mbi), NULL ))
+            return FALSE;
+        if (mbi.State != MEM_COMMIT) return FALSE;
+        region_end = (char *)mbi.BaseAddress + mbi.RegionSize;
+        if (region_end <= p) return FALSE;
+        limit = region_end < end ? region_end : end;
+        prot = mbi.Protect & 0xff;
+
+        if (prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+            prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY)
+        {
+            p = region_end;
+            continue;
+        }
+        if (prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE) return FALSE;
+
+        while (p < limit)
+        {
+            BOOL faulted = FALSE;
+
+            __TRY
+            {
+                __sync_fetch_and_or( (volatile char *)p, 0 );
+            }
+            __EXCEPT_ALL
+            {
+                faulted = TRUE;
+            }
+            __ENDTRY
+            if (faulted) return FALSE;
+            untrapped = TRUE;
+            p += 0x1000;
+        }
+    }
+    return untrapped;
+}
+#endif
+
 NTSTATUS WINAPI wow64_NtReadFile( UINT *args )
 {
     HANDLE handle = get_handle( &args );
@@ -681,6 +738,14 @@ NTSTATUS WINAPI wow64_NtReadFile( UINT *args )
     if (pBTCpuNotifyReadFile) pBTCpuNotifyReadFile( handle, buffer, len, FALSE, 0 );
     status = NtReadFile( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
                          iosb_32to64( &io, io32 ), buffer, len, offset, key );
+#ifdef __aarch64__
+    if ((status == STATUS_ACCESS_VIOLATION || status == STATUS_INVALID_USER_BUFFER) &&
+        untrap_fex_rwx_range( buffer, len ))
+    {
+        status = NtReadFile( handle, event, apc_32to64( apc ), apc_param_32to64( apc, apc_param ),
+                             iosb_32to64( &io, io32 ), buffer, len, offset, key );
+    }
+#endif
     if (pBTCpuNotifyReadFile) pBTCpuNotifyReadFile( handle, buffer, len, TRUE, status );
     put_iosb( io32, &io );
     return status;
