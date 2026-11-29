@@ -5574,6 +5574,17 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         size = ROUND_SIZE( 0, size, page_mask );
     }
 
+    /* A fixed address that Windows accepts (< address_space_limit) but a 39-bit host kernel
+     * cannot map (> host_addr_space_limit) would have succeeded on Windows; relocate it instead. */
+    if (base && !is_dos_memory && (type & MEM_RESERVE) && !(type & MEM_REPLACE_PLACEHOLDER) &&
+        is_beyond_limit( base, size, host_addr_space_limit ))
+    {
+        WARN( "relocating fixed allocation %p-%p beyond host limit %p\n",
+              base, (char *)base + size, host_addr_space_limit );
+        base = NULL;
+        size = ROUND_SIZE( 0, *size_ptr, page_mask );
+    }
+
     /* Compute the alloc type flags */
 
     if (!(type & (MEM_COMMIT | MEM_RESERVE | MEM_RESET))
