@@ -19,6 +19,10 @@
  */
 
 extern void fsync_init(void);
+#ifdef __ANDROID__
+extern int fsync_get_shm_fd(void);
+extern int fsync_get_wtab_fd(void);
+#endif
 extern unsigned int fsync_alloc_shm( int low, int high );
 extern void fsync_free_shm_idx( int shm_idx );
 int fsync_grab_shm_idx( unsigned int shm_idx );

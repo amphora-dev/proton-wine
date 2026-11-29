@@ -18,7 +18,12 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#ifdef __ANDROID__
+extern void fsync_init( DWORD pid, int shm_fd_in, int wtab_fd_in );
+#else
 extern void fsync_init( DWORD pid );
+#endif
+extern void fsync_thread_exit(void);
 extern NTSTATUS fsync_close( HANDLE handle );
 
 extern NTSTATUS fsync_release_semaphore( HANDLE handle, ULONG count, ULONG *prev );

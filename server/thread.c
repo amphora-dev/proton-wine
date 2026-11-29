@@ -1850,6 +1850,10 @@ DECL_HANDLER(init_first_thread)
     if (do_fsync())
     {
         reply->inproc_device = FSYNC_USED_BY_SERVER;
+#ifdef __ANDROID__
+        send_client_fd( process, fsync_get_shm_fd(), FSYNC_USED_BY_SERVER );
+        send_client_fd( process, fsync_get_wtab_fd(), FSYNC_USED_BY_SERVER + 1 );
+#endif
     }
     else if ((fd = get_inproc_device_fd()) >= 0)
     {

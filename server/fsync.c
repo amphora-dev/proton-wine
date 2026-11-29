@@ -44,6 +44,9 @@
 #include "handle.h"
 #include "request.h"
 #include "fsync.h"
+#ifdef __ANDROID__
+# include "wine/fsync_wtab.h"
+#endif
 
 #include "pshpack4.h"
 #include "poppack.h"
@@ -53,17 +56,30 @@
 #endif
 
 #ifdef __ANDROID__
-/* Bionic has no POSIX shared memory. fsync stays off on Android until it
- * shares its memory through an fd passed by the server instead of a name. */
-static inline int shm_open( const char *name, int flags, mode_t mode ) { errno = ENOSYS; return -1; }
-static inline int shm_unlink( const char *name ) { errno = ENOSYS; return -1; }
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+static int create_memfd( const char *name )
+{
+    return syscall( __NR_memfd_create, name, MFD_CLOEXEC );
+}
 #endif
 
 int do_fsync_cached = -1;
 
 int fsync_check_support(void)
 {
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__ANDROID__)
+    const char *env = getenv( "WINEFSYNC" );
+    const char *no_fsync = getenv( "PROTON_NO_FSYNC" );
+    int fd;
+
+    if (!env || !atoi( env )) return 0;
+    if (no_fsync && atoi( no_fsync )) return 0;
+    if ((fd = create_memfd( "wine-fsync-probe" )) == -1) return 0;
+    close( fd );
+    return 1;
+#elif defined(__linux__)
     syscall( __NR_futex_waitv, 0, 0, 0, 0, 0 );
     return getenv( "WINEFSYNC" ) && atoi(getenv( "WINEFSYNC" )) && errno != ENOSYS && errno != EPERM;
 #else
@@ -72,7 +88,11 @@ int fsync_check_support(void)
 }
 
 static char shm_name[29];
-static int shm_fd;
+static int shm_fd = -1;
+#ifdef __ANDROID__
+static int wtab_fd = -1;
+static struct fsync_wtab *wtab;
+#endif
 static off_t shm_size;
 static void **shm_addrs;
 static int shm_addrs_size;  /* length of the allocated shm_addrs array */
@@ -87,13 +107,39 @@ static uint32_t shm_idx_free_search_start_hint;
 
 static void shm_cleanup(void)
 {
+#ifdef __ANDROID__
+    if (shm_fd >= 0) close( shm_fd );
+    if (wtab_fd >= 0) close( wtab_fd );
+#else
     close( shm_fd );
     if (shm_unlink( shm_name ) == -1)
         perror( "shm_unlink" );
+#endif
 }
+
+#ifdef __ANDROID__
+int fsync_get_shm_fd(void) { return shm_fd; }
+int fsync_get_wtab_fd(void) { return wtab_fd; }
+#endif
 
 void fsync_init(void)
 {
+#ifdef __ANDROID__
+    shm_fd = create_memfd( "wine-fsync" );
+    if (shm_fd == -1)
+        fatal_error( "fsync: memfd_create(wine-fsync) failed: %s\n", strerror( errno ) );
+
+    wtab_fd = create_memfd( "wine-fsync-wtab" );
+    if (wtab_fd == -1)
+        fatal_error( "fsync: memfd_create(wine-fsync-wtab) failed: %s\n", strerror( errno ) );
+
+    if (ftruncate( wtab_fd, sizeof(struct fsync_wtab) ) == -1)
+        fatal_error( "fsync: ftruncate(wtab) failed: %s\n", strerror( errno ) );
+
+    wtab = mmap( NULL, sizeof(struct fsync_wtab), PROT_READ | PROT_WRITE, MAP_SHARED, wtab_fd, 0 );
+    if (wtab == MAP_FAILED)
+        fatal_error( "fsync: mmap(wtab) failed: %s\n", strerror( errno ) );
+#else
     struct stat st;
 
     if (fstat( config_dir_fd, &st ) == -1)
@@ -110,6 +156,7 @@ void fsync_init(void)
     shm_fd = shm_open( shm_name, O_RDWR | O_CREAT | O_EXCL, 0644 );
     if (shm_fd == -1)
         perror( "shm_open" );
+#endif
 
     shm_addrs = calloc( 128, sizeof(shm_addrs[0]) );
     shm_addrs_size = 128;
@@ -304,6 +351,9 @@ void fsync_cleanup_process_shm_indices( process_id_t id )
                 fsync_free_shm_idx( i * BITS_IN_FREE_MAP_WORD + j );
         }
     }
+#ifdef __ANDROID__
+    fsync_wt_cleanup_process( wtab, (uint32_t)id );
+#endif
 }
 
 int fsync_grab_shm_idx( unsigned int shm_idx )
@@ -320,6 +370,14 @@ static inline int futex_wake( int *addr, int val )
     return syscall( __NR_futex, addr, 1, val, NULL, 0, 0 );
 }
 
+static inline void fsync_wake( unsigned int shm_idx, int *addr )
+{
+    futex_wake( addr, INT_MAX );
+#ifdef __ANDROID__
+    fsync_wt_wake_bucket( wtab, shm_idx );
+#endif
+}
+
 /* shm layout for events or event-like objects. */
 struct fsync_event
 {
@@ -334,7 +392,7 @@ void fsync_set_event( unsigned int shm_idx )
     struct fsync_event *event = get_shm( shm_idx );
 
     if (!__atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST ))
-        futex_wake( &event->signaled, INT_MAX );
+        fsync_wake( shm_idx, &event->signaled );
 }
 
 void fsync_reset_event( unsigned int shm_idx )
@@ -359,9 +417,9 @@ void fsync_abandon_mutex( unsigned int shm_idx, thread_id_t tid )
     if (debug_level)
         fprintf( stderr, "fsync_abandon_mutexes() idx=%d\n", shm_idx );
 
-    mutex->tid = ~0;
     mutex->count = 0;
-    futex_wake( &mutex->tid, INT_MAX );
+    __atomic_store_n( &mutex->tid, ~0, __ATOMIC_SEQ_CST );
+    fsync_wake( shm_idx, &mutex->tid );
 }
 
 DECL_HANDLER(fsync_free_shm_idx)

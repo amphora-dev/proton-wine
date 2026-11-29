@@ -4384,6 +4384,9 @@ static TEB *init_teb( void *ptr, BOOL is_wow )
     thread_data->alert_fd   = -1;
     list_add_head( &teb_list, &thread_data->entry );
     thread_data->fsync_apc_futex = NULL;
+    thread_data->fsync_apc_idx = 0;
+    thread_data->fsync_wtab_slot = -1;
+    thread_data->fsync_wtab_in_use = 0;
     return teb;
 }
 
