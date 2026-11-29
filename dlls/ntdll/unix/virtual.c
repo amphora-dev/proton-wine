@@ -4494,8 +4494,9 @@ void virtual_free_teb( TEB *teb )
 #ifdef __aarch64__
     if (teb->ChpeV2CpuAreaInfo)
     {
+        ptr = (char *)teb->ChpeV2CpuAreaInfo - kernel_stack_guard_size;
         size = 0;
-        NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
+        NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
     }
 #endif
     if (thread_data->kernel_stack)
