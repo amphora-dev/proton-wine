@@ -575,7 +575,9 @@ static int process_events( DWORD mask )
                            event->data.motion.input.mi.dx, event->data.motion.input.mi.dy,
                            event->data.motion.hwnd, event->data.motion.input.mi.dwFlags );
 
-                NtUserSendHardwareInput( event->data.motion.hwnd, 0, &event->data.motion.input, 0 );
+                /* Let wineserver hit-test by desktop coordinates (0) so shaped/disabled/
+                 * WS_EX_TRANSPARENT overlay windows (e.g. drop-shadow frames) do not steal clicks. */
+                NtUserSendHardwareInput( 0, 0, &event->data.motion.input, 0 );
             }
             break;
 

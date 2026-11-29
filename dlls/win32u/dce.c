@@ -625,6 +625,36 @@ void *window_surface_get_color( struct window_surface *surface, BITMAPINFO *info
     return gdi_bits.ptr;
 }
 
+BOOL window_surface_is_point_transparent( struct window_surface *surface, int x, int y )
+{
+    char shape_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
+    BITMAPINFO *shape_info = (BITMAPINFO *)shape_buf;
+    const BYTE *shape_bits;
+    BOOL ret = FALSE;
+
+    if (!surface || surface == &dummy_surface) return FALSE;
+
+    window_surface_lock( surface );
+    if (surface->alpha_mask || surface->color_key != CLR_INVALID)
+    {
+        if ((shape_bits = window_surface_get_shape( surface, shape_info )))
+        {
+            int width = shape_info->bmiHeader.biWidth;
+            int height = abs( shape_info->bmiHeader.biHeight );
+            UINT stride = height ? shape_info->bmiHeader.biSizeImage / height : 0;
+
+            x -= surface->rect.left;
+            y -= surface->rect.top;
+            if (x < 0 || y < 0 || x >= width || y >= height)
+                ret = TRUE;
+            else if (stride && !(shape_bits[y * stride + (x >> 3)] & (0x80 >> (x & 7))))
+                ret = TRUE;
+        }
+    }
+    window_surface_unlock( surface );
+    return ret;
+}
+
 W32KAPI void window_surface_flush( struct window_surface *surface )
 {
     char color_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];

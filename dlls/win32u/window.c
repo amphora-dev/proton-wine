@@ -2751,6 +2751,30 @@ static HWND *list_children_from_point( HWND hwnd, POINT pt, UINT dpi )
     return NULL;
 }
 
+static BOOL is_layered_point_transparent( HWND hwnd, POINT pt, UINT dpi )
+{
+    struct window_surface *surface;
+    struct window_rects rects;
+    UINT win_dpi;
+    POINT win_pt;
+    BOOL ret;
+
+    if (!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED)) return FALSE;
+    if (!(surface = window_surface_get( hwnd ))) return FALSE;
+
+    win_dpi = get_dpi_for_window( hwnd );
+    win_pt = map_dpi_point( pt, dpi, win_dpi );
+    if (get_window_rects( hwnd, COORDS_SCREEN, &rects, win_dpi ))
+        ret = window_surface_is_point_transparent( surface,
+                                                   win_pt.x - rects.visible.left,
+                                                   win_pt.y - rects.visible.top );
+    else
+        ret = FALSE;
+
+    window_surface_release( surface );
+    return ret;
+}
+
 /***********************************************************************
  *           window_from_point
  *
@@ -2775,6 +2799,8 @@ HWND window_from_point( HWND hwnd, POINT pt, INT *hittest, BOOL send_nchittest )
     for (i = 0; list[i]; i++)
     {
         DWORD style = get_window_long( list[i], GWL_STYLE );
+
+        if (is_layered_point_transparent( list[i], pt, dpi )) continue;
 
         /* If window is minimized or disabled, return at once */
         if (style & WS_DISABLED)

@@ -2656,6 +2656,8 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
             if (next && get_window_relative( orig, GW_OWNER ) == next &&
                 is_current_thread_window( next ))
                 msg->hwnd = window_from_point( next, msg->pt, &hittest, TRUE );
+            else if (orig && (get_window_long( orig, GWL_EXSTYLE ) & WS_EX_LAYERED))
+                msg->hwnd = window_from_point( 0, msg->pt, &hittest, TRUE );
         }
     }
 
