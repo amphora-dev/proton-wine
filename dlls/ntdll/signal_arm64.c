@@ -245,8 +245,18 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 
     for (;;)
     {
+        DWORD64 prev_pc = context.Pc, prev_sp = context.Sp;
+
         status = virtual_unwind( UNW_FLAG_EHANDLER, &dispatch, &context, need_backtrace( rec->ExceptionCode ) );
         if (status != STATUS_SUCCESS) return status;
+
+        /* Stop if unwinding makes no progress (e.g. leaf frame with self-referential LR) */
+        if (context.Pc == prev_pc && context.Sp == prev_sp)
+        {
+            WARN( "no unwind progress at pc %I64x sp %I64x\n", context.Pc, context.Sp );
+            rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+            break;
+        }
 
     unwind_done:
         if (!dispatch.EstablisherFrame) break;

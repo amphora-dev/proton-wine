@@ -306,6 +306,12 @@ static void save_context( CONTEXT *context, const ucontext_t *sigcontext )
     context->Fp   = FP_sig(sigcontext);     /* Frame pointer */
     context->Lr   = LR_sig(sigcontext);     /* Link register */
     context->Sp   = SP_sig(sigcontext);     /* Stack pointer */
+    /* Debug registers are not read from sigcontext; zero them so VEH/SEH handlers
+     * never observe uninitialized stack garbage as hardware breakpoints. */
+    memset( context->Bcr, 0, sizeof(context->Bcr) );
+    memset( context->Bvr, 0, sizeof(context->Bvr) );
+    memset( context->Wcr, 0, sizeof(context->Wcr) );
+    memset( context->Wvr, 0, sizeof(context->Wvr) );
     context->Pc   = PC_sig(sigcontext);     /* Program Counter */
     context->Cpsr = PSTATE_sig(sigcontext) & cpsr_user_mask; /* Current State Register */
     for (i = 0; i <= 28; i++) context->X[i] = REGn_sig( i, sigcontext );
