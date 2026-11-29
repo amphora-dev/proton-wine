@@ -266,6 +266,8 @@ void surface_changed( JNIEnv *env, jobject obj, jint win, jobject surface, jbool
 }
 
 
+static LONG mouse_button_state;
+
 /***********************************************************************
  *           motion_event
  *
@@ -273,7 +275,6 @@ void surface_changed( JNIEnv *env, jobject obj, jint win, jobject surface, jbool
  */
 jboolean motion_event( JNIEnv *env, jobject obj, jint win, jint action, jint x, jint y, jint state, jint vscroll )
 {
-    static LONG button_state;
     union event_data data;
     int prev_state;
 
@@ -292,7 +293,7 @@ jboolean motion_event( JNIEnv *env, jobject obj, jint win, jint action, jint x, 
     /* make sure a subsequent AMOTION_EVENT_ACTION_UP is not treated as a touch event */
     if (mask == AMOTION_EVENT_ACTION_BUTTON_RELEASE) state |= 0x80000000;
 
-    prev_state = InterlockedExchange( &button_state, state );
+    prev_state = InterlockedExchange( &mouse_button_state, state );
 
     data.type = MOTION_EVENT;
     data.motion.hwnd = LongToHandle( win );
@@ -338,6 +339,101 @@ jboolean motion_event( JNIEnv *env, jobject obj, jint win, jint action, jint x, 
     default:
         return JNI_FALSE;
     }
+    send_event( &data );
+    return JNI_TRUE;
+}
+
+
+/***********************************************************************
+ *           relative_motion_event
+ *
+ * JNI callback for Android pointer capture (View.onCapturedPointerEvent)
+ * and relative mouse injection. Emits relative MOUSEEVENTF_MOVE without
+ * MOUSEEVENTF_ABSOLUTE so win32u generates WM_INPUT (RIM_TYPEMOUSE).
+ */
+jboolean relative_motion_event( JNIEnv *env, jobject obj, jint win, jint action,
+                                jint dx, jint dy, jint state, jint vscroll )
+{
+    union event_data data;
+    int prev_state;
+    int mask = action & AMOTION_EVENT_ACTION_MASK;
+    DWORD flags = 0;
+    DWORD mouse_data = 0;
+
+    if (!( mask == AMOTION_EVENT_ACTION_DOWN ||
+           mask == AMOTION_EVENT_ACTION_UP ||
+           mask == AMOTION_EVENT_ACTION_CANCEL ||
+           mask == AMOTION_EVENT_ACTION_SCROLL ||
+           mask == AMOTION_EVENT_ACTION_MOVE ||
+           mask == AMOTION_EVENT_ACTION_HOVER_MOVE ||
+           mask == AMOTION_EVENT_ACTION_BUTTON_PRESS ||
+           mask == AMOTION_EVENT_ACTION_BUTTON_RELEASE ))
+        return JNI_FALSE;
+
+    prev_state = InterlockedExchange( &mouse_button_state, state );
+
+    if (dx || dy) flags |= MOUSEEVENTF_MOVE;
+
+    switch (mask)
+    {
+    case AMOTION_EVENT_ACTION_DOWN:
+    case AMOTION_EVENT_ACTION_BUTTON_PRESS:
+        if ((state & ~prev_state) & AMOTION_EVENT_BUTTON_PRIMARY) flags |= MOUSEEVENTF_LEFTDOWN;
+        if ((state & ~prev_state) & AMOTION_EVENT_BUTTON_SECONDARY) flags |= MOUSEEVENTF_RIGHTDOWN;
+        if ((state & ~prev_state) & AMOTION_EVENT_BUTTON_TERTIARY) flags |= MOUSEEVENTF_MIDDLEDOWN;
+        if ((state & ~prev_state) & AMOTION_EVENT_BUTTON_BACK)
+        {
+            flags |= MOUSEEVENTF_XDOWN;
+            mouse_data |= XBUTTON1;
+        }
+        if ((state & ~prev_state) & AMOTION_EVENT_BUTTON_FORWARD)
+        {
+            flags |= MOUSEEVENTF_XDOWN;
+            mouse_data |= XBUTTON2;
+        }
+        break;
+    case AMOTION_EVENT_ACTION_UP:
+    case AMOTION_EVENT_ACTION_CANCEL:
+    case AMOTION_EVENT_ACTION_BUTTON_RELEASE:
+        if ((prev_state & ~state) & AMOTION_EVENT_BUTTON_PRIMARY) flags |= MOUSEEVENTF_LEFTUP;
+        if ((prev_state & ~state) & AMOTION_EVENT_BUTTON_SECONDARY) flags |= MOUSEEVENTF_RIGHTUP;
+        if ((prev_state & ~state) & AMOTION_EVENT_BUTTON_TERTIARY) flags |= MOUSEEVENTF_MIDDLEUP;
+        if ((prev_state & ~state) & AMOTION_EVENT_BUTTON_BACK)
+        {
+            flags |= MOUSEEVENTF_XUP;
+            mouse_data |= XBUTTON1;
+        }
+        if ((prev_state & ~state) & AMOTION_EVENT_BUTTON_FORWARD)
+        {
+            flags |= MOUSEEVENTF_XUP;
+            mouse_data |= XBUTTON2;
+        }
+        break;
+    case AMOTION_EVENT_ACTION_SCROLL:
+        if (vscroll)
+        {
+            flags |= MOUSEEVENTF_WHEEL;
+            mouse_data = (DWORD)(vscroll < 0 ? -WHEEL_DELTA : WHEEL_DELTA);
+        }
+        break;
+    case AMOTION_EVENT_ACTION_MOVE:
+    case AMOTION_EVENT_ACTION_HOVER_MOVE:
+        break;
+    default:
+        return JNI_FALSE;
+    }
+
+    if (!flags) return JNI_TRUE;
+
+    data.type = MOTION_EVENT;
+    data.motion.hwnd = LongToHandle( win );
+    data.motion.input.type           = INPUT_MOUSE;
+    data.motion.input.mi.dx          = dx;
+    data.motion.input.mi.dy          = dy;
+    data.motion.input.mi.mouseData   = mouse_data;
+    data.motion.input.mi.time        = 0;
+    data.motion.input.mi.dwExtraInfo = 0;
+    data.motion.input.mi.dwFlags     = flags;
     send_event( &data );
     return JNI_TRUE;
 }
@@ -422,8 +518,9 @@ static int process_events( DWORD mask )
             break;  /* always process it to unblock other threads */
         case MOTION_EVENT:
             if (event->data.motion.input.mi.dwFlags & (MOUSEEVENTF_LEFTDOWN|MOUSEEVENTF_RIGHTDOWN|
-                                                       MOUSEEVENTF_MIDDLEDOWN|MOUSEEVENTF_LEFTUP|
-                                                       MOUSEEVENTF_RIGHTUP|MOUSEEVENTF_MIDDLEUP))
+                                                       MOUSEEVENTF_MIDDLEDOWN|MOUSEEVENTF_XDOWN|
+                                                       MOUSEEVENTF_LEFTUP|MOUSEEVENTF_RIGHTUP|
+                                                       MOUSEEVENTF_MIDDLEUP|MOUSEEVENTF_XUP))
             {
                 if (mask & QS_MOUSEBUTTON) break;
             }
@@ -1137,11 +1234,61 @@ static BOOL get_icon_info( HICON handle, ICONINFOEXW *ret )
 }
 
 
+static pthread_mutex_t pointer_capture_mutex = PTHREAD_MUTEX_INITIALIZER;
+static BOOL cursor_hidden;
+static BOOL cursor_clipped;
+static BOOL pointer_captured;
+
+static void update_pointer_capture( BOOL force )
+{
+    BOOL want, notify = FALSE;
+
+    pthread_mutex_lock( &pointer_capture_mutex );
+    want = cursor_hidden && cursor_clipped;
+    if (force || want != pointer_captured)
+    {
+        pointer_captured = want;
+        notify = TRUE;
+    }
+    pthread_mutex_unlock( &pointer_capture_mutex );
+
+    if (notify) ioctl_set_pointer_capture( want );
+}
+
+static BOOL cursor_bits_transparent( const unsigned int *bits, unsigned int width, unsigned int height )
+{
+    unsigned int i, count = width * height;
+
+    if (!bits || !count) return TRUE;
+    for (i = 0; i < count; i++)
+        if (bits[i] & 0xff000000u) return FALSE;
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           ANDROID_ClipCursor
+ */
+BOOL ANDROID_ClipCursor( const RECT *clip, BOOL reset )
+{
+    TRACE( "clip %s reset %u\n", wine_dbgstr_rect( clip ), reset );
+
+    pthread_mutex_lock( &pointer_capture_mutex );
+    cursor_clipped = !reset && clip != NULL;
+    pthread_mutex_unlock( &pointer_capture_mutex );
+
+    update_pointer_capture( reset );
+    return TRUE;
+}
+
+
 /***********************************************************************
  *           ANDROID_SetCursor
  */
 void ANDROID_SetCursor( HWND hwnd, HCURSOR handle )
 {
+    BOOL hidden = TRUE;
+
     if (handle)
     {
         unsigned int width = 0, height = 0, *bits = NULL;
@@ -1162,6 +1309,11 @@ void ANDROID_SetCursor( HWND hwnd, HCURSOR handle )
                 info.xHotspot = width / 2;
                 info.yHotspot = height / 2;
             }
+            hidden = cursor_bits_transparent( bits, width, height );
+        }
+        else
+        {
+            hidden = FALSE;
         }
         ioctl_set_cursor( id, width, height, info.xHotspot, info.yHotspot, bits );
         free( bits );
@@ -1169,6 +1321,12 @@ void ANDROID_SetCursor( HWND hwnd, HCURSOR handle )
         NtGdiDeleteObjectApp( info.hbmMask );
     }
     else ioctl_set_cursor( 0, 0, 0, 0, 0, NULL );
+
+    pthread_mutex_lock( &pointer_capture_mutex );
+    cursor_hidden = hidden;
+    pthread_mutex_unlock( &pointer_capture_mutex );
+
+    update_pointer_capture( FALSE );
 }
 
 

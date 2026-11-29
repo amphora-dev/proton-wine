@@ -8,6 +8,7 @@ UNIX_LIBS = -lwin32u $(PTHREAD_LIBS)
 SOURCES = \
 	device.c \
 	dllmain.c \
+	gamepad_host.c \
 	init.c \
 	keyboard.c \
 	opengl.c \

@@ -116,6 +116,12 @@ extern int ioctl_set_capture( HWND hwnd );
 extern int ioctl_set_cursor( int id, int width, int height,
                              int hotspotx, int hotspoty, const unsigned int *bits );
 extern int ioctl_present_connect( HWND hwnd );
+extern int ioctl_set_pointer_capture( BOOL capture );
+extern void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int duration_ms );
+
+/* host-side gamepad hub */
+extern void gamepad_host_init( ALooper *looper, JNIEnv *env );
+extern int gamepad_host_connect( void );
 
 
 /**************************************************************************
@@ -176,6 +182,7 @@ extern INT ANDROID_GetKeyNameText( LONG lparam, LPWSTR buffer, INT size );
 extern UINT ANDROID_MapVirtualKeyEx( UINT code, UINT maptype, HKL hkl );
 extern SHORT ANDROID_VkKeyScanEx( WCHAR ch, HKL hkl );
 extern void ANDROID_SetCursor( HWND hwnd, HCURSOR handle );
+extern BOOL ANDROID_ClipCursor( const RECT *clip, BOOL reset );
 extern BOOL ANDROID_CreateDesktop( const WCHAR *name, UINT width, UINT height );
 extern BOOL ANDROID_CreateWindow( HWND hwnd );
 extern void ANDROID_SetDesktopWindow( HWND hwnd );
@@ -216,8 +223,16 @@ extern void surface_changed( JNIEnv *env, jobject obj, jint win, jobject surface
                              jboolean client );
 extern jboolean motion_event( JNIEnv *env, jobject obj, jint win, jint action,
                               jint x, jint y, jint state, jint vscroll );
+extern jboolean relative_motion_event( JNIEnv *env, jobject obj, jint win, jint action,
+                                       jint dx, jint dy, jint state, jint vscroll );
 extern jboolean keyboard_event( JNIEnv *env, jobject obj, jint win, jint action,
                                 jint keycode, jint state );
+extern jboolean gamepad_connect_jni( JNIEnv *env, jobject obj, jint id, jint vid, jint pid,
+                                     jint version, jint bus_type, jint flags, jstring name );
+extern void gamepad_disconnect_jni( JNIEnv *env, jobject obj, jint id );
+extern void gamepad_update_jni( JNIEnv *env, jobject obj, jint id, jint buttons,
+                                jint lx, jint ly, jint rx, jint ry,
+                                jint lt, jint rt, jint hat_x, jint hat_y );
 
 enum event_type
 {
