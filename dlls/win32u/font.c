@@ -2176,7 +2176,7 @@ static struct gdi_font_face *find_best_matching_face( const struct gdi_font_fami
         int score = (italic ^ it) + (bold ^ bd);
 
         if (!can_select_face( face, fs, can_use_bitmap )) continue;
-        if (score > best_score) continue;
+        if (score > best_score || (score == best_score && best && best->scalable)) continue;
         TRACE( "(it=%d, bd=%d) is selected for (it=%d, bd=%d)\n", italic, bold, it, bd );
         best_score = score;
         best = face;
