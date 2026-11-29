@@ -3105,12 +3105,19 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
             goto failed;
         }
 
-        /* read-only files cannot be replaced */
+        /* read-only files cannot be replaced (shared COW store links are always read-only) */
         if (!(st.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)) &&
             !(flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE))
         {
-            set_error( STATUS_ACCESS_DENIED );
-            goto failed;
+            struct stat cow_st;
+            char *target = cow_store_target( name, &cow_st );
+            int is_cow = (target != NULL);
+            free( target );
+            if (!is_cow)
+            {
+                set_error( STATUS_ACCESS_DENIED );
+                goto failed;
+            }
         }
 
         /* can't replace an opened file */
