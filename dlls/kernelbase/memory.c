@@ -238,6 +238,10 @@ void WINAPI DECLSPEC_HOTPATCH GetNativeSystemInfo( SYSTEM_INFO *si )
     SYSTEM_BASIC_INFORMATION basic_info;
     SYSTEM_CPU_INFORMATION cpu_info;
 
+#ifdef __arm64ec__
+    GetSystemInfo( si );
+    return;
+#endif
     if (is_wow64)
     {
         USHORT current_machine, native_machine;
