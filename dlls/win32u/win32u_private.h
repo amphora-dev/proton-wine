@@ -55,6 +55,7 @@ extern void move_window_bits_surface( HWND hwnd, const RECT *window_rect, struct
 extern void register_window_surface( struct window_surface *old,
                                      struct window_surface *new );
 extern void *window_surface_get_color( struct window_surface *surface, BITMAPINFO *info );
+extern BOOL window_surface_is_point_transparent( struct window_surface *surface, int x, int y );
 
 extern int force_present_to_surface( const RECT *win_rect );
 
