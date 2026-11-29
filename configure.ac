@@ -26,6 +26,7 @@ AC_ARG_ENABLE(sast,  AS_HELP_STRING([--enable-sast],[enable static application s
 AC_ARG_ENABLE(silent-rules, AS_HELP_STRING([--enable-silent-rules],[use silent build rules (override: "make V=1")]))
 AC_ARG_ENABLE(werror, AS_HELP_STRING([--enable-werror],[treat compilation warnings as errors]))
 
+AC_ARG_WITH(aaudio,    AS_HELP_STRING([--without-aaudio],[do not use Android AAudio sound support]))
 AC_ARG_WITH(alsa,      AS_HELP_STRING([--without-alsa],[do not use the Alsa sound support]))
 AC_ARG_WITH(capi,      AS_HELP_STRING([--without-capi],[do not use CAPI (ISDN support)]))
 AC_ARG_WITH(coreaudio, AS_HELP_STRING([--without-coreaudio],[do not use the CoreAudio sound support]))
@@ -1743,6 +1744,19 @@ WINE_NOTICE_WITH(gstreamer,[test "x$ac_glib2_broken" != xyes -a "x$ac_cv_lib_gst
                  [gstreamer-1.0 base plugins ${notice_platform}development files not found, GStreamer won't be supported.],
                  [enable_winegstreamer])
 
+dnl **** Check for Android AAudio ****
+AC_SUBST(AAUDIO_LIBS,"")
+AC_SUBST(AAUDIO_CFLAGS,"")
+if test "x$with_aaudio" != "xno"
+then
+    AC_CHECK_HEADER([aaudio/AAudio.h],
+        [AC_CHECK_LIB(aaudio, AAudio_createStreamBuilder,
+            [AAUDIO_LIBS="-laaudio"])])
+fi
+WINE_NOTICE_WITH(aaudio,[test -z "$AAUDIO_LIBS"],
+                 [libaaudio ${notice_platform}development files not found, Android AAudio won't be supported.],
+                 [enable_wineaaudio_drv])
+
 dnl **** Check for ALSA 1.x ****
 AC_SUBST(ALSA_LIBS,"")
 if test "x$with_alsa" != "xno"
@@ -1939,8 +1953,8 @@ WINE_NOTICE_WITH(netapi,[test "x$ac_cv_lib_soname_netapi" = "x"],
 
 
 dnl **** Check for any sound system ****
-if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv" = xnonononono -a \
-        "x$with_alsa$with_coreaudio$with_oss$with_pulse" != xnononono
+if test "x$enable_wineaaudio_drv$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv" = xnononononono -a \
+        "x$with_aaudio$with_alsa$with_coreaudio$with_oss$with_pulse" != xnonononono
 then
     WINE_WARNING([No sound system was found. Windows applications will be silent.])
 fi
@@ -3435,6 +3449,7 @@ WINE_CONFIG_MAKEFILE(dlls/windowscodecs)
 WINE_CONFIG_MAKEFILE(dlls/windowscodecs/tests)
 WINE_CONFIG_MAKEFILE(dlls/windowscodecsext)
 WINE_CONFIG_MAKEFILE(dlls/windowscodecsext/tests)
+WINE_CONFIG_MAKEFILE(dlls/wineaaudio.drv)
 WINE_CONFIG_MAKEFILE(dlls/winealsa.drv)
 WINE_CONFIG_MAKEFILE(dlls/wineandroid.drv)
 WINE_CONFIG_MAKEFILE(dlls/winebth.sys)
