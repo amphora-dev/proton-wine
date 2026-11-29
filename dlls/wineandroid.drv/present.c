@@ -205,9 +205,10 @@ static void presenter_release( struct presenter *presenter )
 /* Tells the Wine process that an image is free again. Closes the frame's fence. An image is released
  * once for each time it was presented, so what waits in the socket is bounded by the images there are,
  * and sending does not block. */
-static void send_release( struct presenter *presenter, struct frame *frame )
+static void send_release( struct presenter *presenter, struct frame *frame, int flags )
 {
-    struct present_message msg = { .type = PRESENT_RELEASE, .swapchain = frame->swapchain, .image = frame->image };
+    struct present_message msg = { .type = PRESENT_RELEASE, .swapchain = frame->swapchain,
+                                   .image = frame->image, .flags = flags };
 
     if (frame->swapchain) present_send( presenter->socket, &msg, frame->fence );
     if (frame->fence >= 0) close( frame->fence );
@@ -221,7 +222,7 @@ static void hold_frame( struct presenter *presenter, struct frame *frame )
 {
     if (presenter->held_count == PRESENT_MAX_IMAGES)
     {
-        send_release( presenter, &presenter->held[0] );
+        send_release( presenter, &presenter->held[0], 0 );
         memmove( presenter->held, presenter->held + 1, --presenter->held_count * sizeof(*presenter->held) );
     }
     presenter->held[presenter->held_count++] = *frame;
@@ -232,7 +233,7 @@ static void hold_frame( struct presenter *presenter, struct frame *frame )
 static void release_held_frame( struct presenter *presenter )
 {
     if (!presenter->held_count) return;
-    send_release( presenter, &presenter->held[0] );
+    send_release( presenter, &presenter->held[0], 0 );
     memmove( presenter->held, presenter->held + 1, --presenter->held_count * sizeof(*presenter->held) );
 }
 
@@ -243,7 +244,8 @@ static void transaction_complete( void *context, ASurfaceTransactionStats *stats
     struct presenter *presenter = completion->presenter;
 
     completion->replaced.fence = pASurfaceTransactionStats_getPreviousReleaseFenceFd( stats, completion->layer );
-    send_release( presenter, &completion->replaced );
+    send_release( presenter, &completion->replaced,
+                  completion->replaced.fence >= 0 ? PRESENT_RELEASE_DISPLAY : 0 );
 
     pthread_mutex_lock( &presenter->lock );
     /* a transaction on a layer that was replaced since says nothing about the one on the current layer */
@@ -276,7 +278,7 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
     if (!swapchain || frame->image < 0 || frame->image >= swapchain->count)
     {
         /* nothing to show; whoever sent it must not wait for it forever */
-        send_release( presenter, frame );
+        send_release( presenter, frame, 0 );
         return;
     }
     if (!presenter->layer)
@@ -286,13 +288,13 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
     }
     if (!(completion = malloc( sizeof(*completion) )))
     {
-        send_release( presenter, frame );
+        send_release( presenter, frame, 0 );
         return;
     }
     if (!(transaction = pASurfaceTransaction_create()))
     {
         free( completion );
-        send_release( presenter, frame );
+        send_release( presenter, frame, 0 );
         return;
     }
 
@@ -353,7 +355,7 @@ static void handle_frame( struct presenter *presenter, const struct present_mess
     /* Newest frame only: one transaction per refresh is all the compositor can show. A frame that a
      * newer one overtakes while it waits here never leaves this process, so the program gets its
      * image back at once and is not held to the refresh rate. */
-    if (presenter->waiting.swapchain) send_release( presenter, &presenter->waiting );
+    if (presenter->waiting.swapchain) send_release( presenter, &presenter->waiting, 0 );
     presenter->waiting = frame;
 }
 
