@@ -969,6 +969,7 @@ SOURCES = \
 	wine/epm.idl \
 	wine/exception.h \
 	wine/fil_data.idl \
+	wine/fsync_wtab.h \
 	wine/gdi_driver.h \
 	wine/glu.h \
 	wine/hid.h \
