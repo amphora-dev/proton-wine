@@ -4971,9 +4971,26 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input, 
         if ((out_size / sizeof(PROCESSOR_POWER_INFORMATION)) < out_cpus) return STATUS_BUFFER_TOO_SMALL;
 #if defined(linux)
         {
+            static pthread_mutex_t power_info_mutex = PTHREAD_MUTEX_INITIALIZER;
+            static PROCESSOR_POWER_INFORMATION *cached_power;
+            static int cached_cpus;
+            static ULONGLONG cached_ms;
+            struct timespec ts;
+            ULONGLONG now_ms;
             unsigned int val;
             char filename[128];
             FILE* f;
+
+            clock_gettime( CLOCK_MONOTONIC, &ts );
+            now_ms = (ULONGLONG)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+
+            mutex_lock( &power_info_mutex );
+            if (cached_power && cached_cpus == out_cpus && now_ms - cached_ms < 500)
+            {
+                memcpy( cpu_power, cached_power, out_cpus * sizeof(*cpu_power) );
+                mutex_unlock( &power_info_mutex );
+                return STATUS_SUCCESS;
+            }
 
             for(i = 0; i < out_cpus; i++) {
                 snprintf(filename, sizeof(filename), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
@@ -5011,6 +5028,22 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input, 
                 cpu_power[i].MaxIdleState = 0;     /* FIXME */
                 cpu_power[i].CurrentIdleState = 0; /* FIXME */
             }
+
+            if (cached_cpus != out_cpus)
+            {
+                PROCESSOR_POWER_INFORMATION *tmp = realloc( cached_power, out_cpus * sizeof(*tmp) );
+                if (tmp)
+                {
+                    cached_power = tmp;
+                    cached_cpus = out_cpus;
+                }
+            }
+            if (cached_power && cached_cpus == out_cpus)
+            {
+                memcpy( cached_power, cpu_power, out_cpus * sizeof(*cpu_power) );
+                cached_ms = now_ms;
+            }
+            mutex_unlock( &power_info_mutex );
         }
 #elif defined(__FreeBSD__) || defined (__FreeBSD_kernel__) || defined(__DragonFly__)
         {
