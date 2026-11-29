@@ -34,6 +34,10 @@
 #include <net/if.h>
 #endif
 
+#ifdef HAVE_IFADDRS_H
+#include <ifaddrs.h>
+#endif
+
 #ifdef HAVE_NET_IF_ARP_H
 #include <net/if_arp.h>
 #endif
@@ -334,13 +338,38 @@ static unsigned int update_if_table( void )
     unsigned int append_count = 0;
     struct if_entry *if_entry;
 
-    for (entry = indices; entry->if_index; entry++)
+    if (indices)
     {
-        if (!find_entry_from_index( entry->if_index ) && add_entry( entry->if_index, entry->if_name ))
-            ++append_count;
+        for (entry = indices; entry->if_index; entry++)
+        {
+            if (!find_entry_from_index( entry->if_index ) && add_entry( entry->if_index, entry->if_name ))
+                ++append_count;
+        }
+        if_freenameindex( indices );
     }
+#ifdef HAVE_IFADDRS_H
+    else
+    {
+        /* Android 11+ SELinux blocks RTM_GETLINK so if_nameindex() returns NULL;
+         * fall back to getifaddrs() + if_nametoindex() so if_list stays populated
+         * without crashing while holding if_list_lock. */
+        struct ifaddrs *addrs, *ifa;
 
-    if_freenameindex( indices );
+        if (!getifaddrs( &addrs ))
+        {
+            for (ifa = addrs; ifa; ifa = ifa->ifa_next)
+            {
+                unsigned int index;
+
+                if (!ifa->ifa_name) continue;
+                index = if_nametoindex( ifa->ifa_name );
+                if (index && !find_entry_from_index( index ) && add_entry( index, ifa->ifa_name ))
+                    ++append_count;
+            }
+            freeifaddrs( addrs );
+        }
+    }
+#endif
 
     if (!have_ethernet_iface && fake_ethernet_adapter() && (if_entry = add_entry( 0xdeadbeef, "eth0faked" )))
     {
