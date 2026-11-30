@@ -1543,40 +1543,44 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
         }
         freeifaddrs( addrs );
 
-        if (!(fp = fopen( "/proc/net/route", "r" ))) return STATUS_NOT_SUPPORTED;
-
-        /* skip header line */
-        fgets( buf, sizeof(buf), fp );
-        while ((ptr = fgets( buf, sizeof(buf), fp )))
+        if ((fp = fopen( "/proc/net/route", "r" )))
         {
-            while (!isspace( *ptr )) ptr++;
-            *ptr++ = '\0';
-
-            if (!convert_unix_name_to_luid( buf, &entry.luid )) continue;
-            if (!convert_luid_to_index( &entry.luid, &entry.if_index )) continue;
-
-            entry.prefix.s_addr = strtoul( ptr, &ptr, 16 );
-            entry.next_hop.s_addr = strtoul( ptr + 1, &ptr, 16 );
-            rtf_flags = strtoul( ptr + 1, &ptr, 16 );
-            strtoul( ptr + 1, &ptr, 16 ); /* refcount, skip */
-            strtoul( ptr + 1, &ptr, 16 ); /* use, skip */
-            entry.metric = strtoul( ptr + 1, &ptr, 16 );
-            mask.s_addr = strtoul( ptr + 1, &ptr, 16 );
-            entry.prefix_len = mask_v4_to_prefix( &mask );
-            entry.protocol = (rtf_flags & RTF_GATEWAY) ? MIB_IPPROTO_NETMGMT : MIB_IPPROTO_LOCAL;
-            entry.loopback = entry.protocol == MIB_IPPROTO_LOCAL && entry.prefix_len == 32;
-
-            if (num < *count)
+            /* skip header line */
+            fgets( buf, sizeof(buf), fp );
+            while ((ptr = fgets( buf, sizeof(buf), fp )))
             {
-                ipv4_forward_fill_entry( &entry, key_data, rw_data, dynamic_data, static_data );
-                key_data = (BYTE *)key_data + key_size;
-                rw_data = (BYTE *)rw_data + rw_size;
-                dynamic_data = (BYTE *)dynamic_data + dynamic_size;
-                static_data = (BYTE *)static_data + static_size;
+                while (!isspace( *ptr )) ptr++;
+                *ptr++ = '\0';
+
+                if (!convert_unix_name_to_luid( buf, &entry.luid )) continue;
+                if (!convert_luid_to_index( &entry.luid, &entry.if_index )) continue;
+
+                entry.prefix.s_addr = strtoul( ptr, &ptr, 16 );
+                entry.next_hop.s_addr = strtoul( ptr + 1, &ptr, 16 );
+                rtf_flags = strtoul( ptr + 1, &ptr, 16 );
+                strtoul( ptr + 1, &ptr, 16 ); /* refcount, skip */
+                strtoul( ptr + 1, &ptr, 16 ); /* use, skip */
+                entry.metric = strtoul( ptr + 1, &ptr, 16 );
+                mask.s_addr = strtoul( ptr + 1, &ptr, 16 );
+                entry.prefix_len = mask_v4_to_prefix( &mask );
+                entry.protocol = (rtf_flags & RTF_GATEWAY) ? MIB_IPPROTO_NETMGMT : MIB_IPPROTO_LOCAL;
+                entry.loopback = entry.protocol == MIB_IPPROTO_LOCAL && entry.prefix_len == 32;
+
+                if (num < *count)
+                {
+                    ipv4_forward_fill_entry( &entry, key_data, rw_data, dynamic_data, static_data );
+                    key_data = (BYTE *)key_data + key_size;
+                    rw_data = (BYTE *)rw_data + rw_size;
+                    dynamic_data = (BYTE *)dynamic_data + dynamic_size;
+                    static_data = (BYTE *)static_data + static_size;
+                }
+                num++;
             }
-            num++;
+            fclose( fp );
         }
-        fclose( fp );
+#ifndef __ANDROID__
+        else return STATUS_NOT_SUPPORTED;
+#endif
     }
 #elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_DUMP)
     {
