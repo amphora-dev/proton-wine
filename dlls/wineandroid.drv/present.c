@@ -114,9 +114,10 @@ struct swapchain
 
 struct frame
 {
-    int swapchain;  /* 0 for none */
-    int image;
-    int fence;      /* of its rendering, -1 for none or once the compositor has it */
+    int      swapchain;   /* 0 for none */
+    int      image;
+    int      fence;       /* of its rendering, -1 for none or once the compositor has it */
+    uint64_t present_id;  /* 0 when the application did not attach one */
 };
 
 /* The Vulkan surface of one window, as the host sees it. */
@@ -146,13 +147,15 @@ struct completion
 {
     struct presenter *presenter;
     ASurfaceControl  *layer;
-    struct frame      replaced;   /* the frame this transaction took off the layer */
+    struct frame      replaced;             /* the frame this transaction took off the layer */
+    int               presented_swapchain;  /* swapchain of the frame this transaction presented */
+    uint64_t          presented_id;         /* present_id of that frame, 0 if none */
 };
 
 static struct list presenters = LIST_INIT( presenters );
 static pthread_mutex_t presenters_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static const struct frame no_frame = { 0, -1, -1 };
+static const struct frame no_frame = { 0, -1, -1, 0 };
 
 static void release_swapchain( struct swapchain *swapchain )
 {
@@ -215,6 +218,14 @@ static void send_release( struct presenter *presenter, struct frame *frame, int 
     *frame = no_frame;
 }
 
+/* Tells the Wine process that present_id completed. The fence stays the caller's. */
+static void send_present_complete( struct presenter *presenter, int swapchain, uint64_t present_id, int fence )
+{
+    struct present_message msg = { .type = PRESENT_COMPLETE, .swapchain = swapchain, .present_id = present_id };
+
+    if (swapchain && present_id) present_send( presenter->socket, &msg, fence );
+}
+
 static void submit_frame( struct presenter *presenter, struct frame *frame );
 
 /* Keeps a frame presented while there is no layer. Takes the frame's fence. */
@@ -222,6 +233,8 @@ static void hold_frame( struct presenter *presenter, struct frame *frame )
 {
     if (presenter->held_count == PRESENT_MAX_IMAGES)
     {
+        send_present_complete( presenter, presenter->held[0].swapchain, presenter->held[0].present_id,
+                               presenter->held[0].fence );
         send_release( presenter, &presenter->held[0], 0 );
         memmove( presenter->held, presenter->held + 1, --presenter->held_count * sizeof(*presenter->held) );
     }
@@ -233,6 +246,8 @@ static void hold_frame( struct presenter *presenter, struct frame *frame )
 static void release_held_frame( struct presenter *presenter )
 {
     if (!presenter->held_count) return;
+    send_present_complete( presenter, presenter->held[0].swapchain, presenter->held[0].present_id,
+                           presenter->held[0].fence );
     send_release( presenter, &presenter->held[0], 0 );
     memmove( presenter->held, presenter->held + 1, --presenter->held_count * sizeof(*presenter->held) );
 }
@@ -246,6 +261,12 @@ static void transaction_complete( void *context, ASurfaceTransactionStats *stats
     completion->replaced.fence = pASurfaceTransactionStats_getPreviousReleaseFenceFd( stats, completion->layer );
     send_release( presenter, &completion->replaced,
                   completion->replaced.fence >= 0 ? PRESENT_RELEASE_DISPLAY : 0 );
+    if (completion->presented_id)
+    {
+        int present_fence = pASurfaceTransactionStats_getPresentFenceFd( stats );
+        send_present_complete( presenter, completion->presented_swapchain, completion->presented_id, present_fence );
+        if (present_fence >= 0) close( present_fence );
+    }
 
     pthread_mutex_lock( &presenter->lock );
     /* a transaction on a layer that was replaced since says nothing about the one on the current layer */
@@ -278,6 +299,7 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
     if (!swapchain || frame->image < 0 || frame->image >= swapchain->count)
     {
         /* nothing to show; whoever sent it must not wait for it forever */
+        send_present_complete( presenter, frame->swapchain, frame->present_id, frame->fence );
         send_release( presenter, frame, 0 );
         return;
     }
@@ -288,12 +310,14 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
     }
     if (!(completion = malloc( sizeof(*completion) )))
     {
+        send_present_complete( presenter, frame->swapchain, frame->present_id, frame->fence );
         send_release( presenter, frame, 0 );
         return;
     }
     if (!(transaction = pASurfaceTransaction_create()))
     {
         free( completion );
+        send_present_complete( presenter, frame->swapchain, frame->present_id, frame->fence );
         send_release( presenter, frame, 0 );
         return;
     }
@@ -321,12 +345,15 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
     completion->presenter = presenter;
     completion->layer = presenter->layer;
     completion->replaced = presenter->shown;
+    completion->presented_swapchain = frame->swapchain;
+    completion->presented_id = frame->present_id;
     InterlockedIncrement( &presenter->ref );
     pASurfaceControl_acquire( presenter->layer );
     pASurfaceTransaction_setOnComplete( transaction, completion, transaction_complete );
 
     presenter->shown = *frame;
     presenter->shown.fence = -1;
+    presenter->shown.present_id = 0;
     presenter->in_flight = TRUE;
     *frame = no_frame;
 
@@ -337,7 +364,7 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
 static void handle_frame( struct presenter *presenter, const struct present_message *msg, int fence )
 {
     struct swapchain *swapchain = find_swapchain( presenter, msg->swapchain );
-    struct frame frame = { msg->swapchain, msg->image, fence };
+    struct frame frame = { msg->swapchain, msg->image, fence, msg->present_id };
 
     if (!swapchain)
     {
@@ -354,8 +381,19 @@ static void handle_frame( struct presenter *presenter, const struct present_mess
 
     /* Newest frame only: one transaction per refresh is all the compositor can show. A frame that a
      * newer one overtakes while it waits here never leaves this process, so the program gets its
-     * image back at once and is not held to the refresh rate. */
-    if (presenter->waiting.swapchain) send_release( presenter, &presenter->waiting, 0 );
+     * image back at once and is not held to the refresh rate. In IMMEDIATE / unlimited mode, the
+     * overtaken frame also completes on its GPU render fence; in MAILBOX mode, its present_id rolls
+     * forward so waiters wake when the superseding frame scans out. */
+    if (presenter->waiting.swapchain)
+    {
+        struct swapchain *waiting_sc = find_swapchain( presenter, presenter->waiting.swapchain );
+        if ((waiting_sc && (waiting_sc->flags & PRESENT_IMMEDIATE)) || presenter->waiting.swapchain != frame.swapchain)
+            send_present_complete( presenter, presenter->waiting.swapchain, presenter->waiting.present_id,
+                                   presenter->waiting.fence );
+        else if (presenter->waiting.present_id > frame.present_id)
+            frame.present_id = presenter->waiting.present_id;
+        send_release( presenter, &presenter->waiting, 0 );
+    }
     presenter->waiting = frame;
 }
 
