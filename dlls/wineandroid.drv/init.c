@@ -387,6 +387,7 @@ DECL_FUNCPTR( ASurfaceTransaction_setBufferTransparency );
 DECL_FUNCPTR( ASurfaceTransaction_setVisibility );
 DECL_FUNCPTR( ASurfaceTransaction_setOnComplete );
 DECL_FUNCPTR( ASurfaceTransactionStats_getPreviousReleaseFenceFd );
+DECL_FUNCPTR( ASurfaceTransactionStats_getPresentFenceFd );
 void (*pASurfaceTransaction_setEnableBackPressure)( ASurfaceTransaction *transaction, ASurfaceControl *surface_control, bool enable );
 
 static void load_android_libs( BOOL host )
@@ -452,6 +453,7 @@ static void load_android_libs( BOOL host )
         LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setVisibility );
         LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setOnComplete );
         LOAD_FUNCPTR( libandroid, ASurfaceTransactionStats_getPreviousReleaseFenceFd );
+        LOAD_FUNCPTR( libandroid, ASurfaceTransactionStats_getPresentFenceFd );
         pASurfaceTransaction_setEnableBackPressure = dlsym( libandroid, "ASurfaceTransaction_setEnableBackPressure" );
     }
 }

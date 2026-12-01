@@ -85,6 +85,7 @@ DECL_FUNCPTR( ASurfaceTransaction_setBufferTransparency );
 DECL_FUNCPTR( ASurfaceTransaction_setVisibility );
 DECL_FUNCPTR( ASurfaceTransaction_setOnComplete );
 DECL_FUNCPTR( ASurfaceTransactionStats_getPreviousReleaseFenceFd );
+DECL_FUNCPTR( ASurfaceTransactionStats_getPresentFenceFd );
 /* API 31, NULL before that */
 extern void (*pASurfaceTransaction_setEnableBackPressure)( ASurfaceTransaction *transaction, ASurfaceControl *surface_control, bool enable );
 #endif
@@ -146,6 +147,7 @@ enum present_message_type
     PRESENT_FRAME,    /* to the host: show an image; carries the fence of its rendering, if any */
     PRESENT_DESTROY,  /* to the host: the swapchain is gone */
     PRESENT_RELEASE,  /* from the host: the image is free; carries the fence to wait for, if any */
+    PRESENT_COMPLETE, /* from the host: present_id was presented; carries the display present fence, if any */
 };
 
 enum present_flags
@@ -153,17 +155,19 @@ enum present_flags
     PRESENT_OPAQUE          = 1,  /* the alpha channel means nothing */
     PRESENT_FIFO            = 2,  /* show every frame, in order */
     PRESENT_RELEASE_DISPLAY = 4,  /* PRESENT_RELEASE carries a compositor display retirement fence */
+    PRESENT_IMMEDIATE       = 8,  /* overtaken frames complete on GPU render fence, not display VSync */
 };
 
 struct present_message
 {
-    int type;
-    int swapchain;
-    int image;
-    int count;
-    int width;
-    int height;
-    int flags;
+    int      type;
+    int      swapchain;
+    int      image;
+    int      count;
+    int      width;
+    int      height;
+    int      flags;
+    uint64_t present_id;
 };
 
 /* host process side */
