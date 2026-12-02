@@ -187,52 +187,47 @@ static int looper_handle_gamepad_ctrl( int fd, int events, void *data )
     for (;;)
     {
         struct android_gamepad_msg msg;
+        JNIEnv *env = NULL;
         ssize_t ret;
 
+        pthread_mutex_lock( &gamepad_lock );
+        if (bus_ctrl_fd != fd)
+        {
+            pthread_mutex_unlock( &gamepad_lock );
+            return 0;
+        }
         if (events & (ALOOPER_EVENT_HANGUP | ALOOPER_EVENT_ERROR))
         {
-            pthread_mutex_lock( &gamepad_lock );
-            if (bus_ctrl_fd == fd)
-            {
-                if (host_looper) pALooper_removeFd( host_looper, fd );
-                close( fd );
-                bus_ctrl_fd = -1;
-            }
+            if (host_looper) pALooper_removeFd( host_looper, fd );
+            close( fd );
+            bus_ctrl_fd = -1;
             pthread_mutex_unlock( &gamepad_lock );
             return 0;
         }
 
-        ret = recv( fd, &msg, sizeof(msg), MSG_DONTWAIT );
-        if (ret < 0)
-        {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            pthread_mutex_lock( &gamepad_lock );
-            if (bus_ctrl_fd == fd)
-            {
-                if (host_looper) pALooper_removeFd( host_looper, fd );
-                close( fd );
-                bus_ctrl_fd = -1;
-            }
-            pthread_mutex_unlock( &gamepad_lock );
-            return 0;
-        }
-        if (ret == 0)
-        {
-            pthread_mutex_lock( &gamepad_lock );
-            if (bus_ctrl_fd == fd)
-            {
-                if (host_looper) pALooper_removeFd( host_looper, fd );
-                close( fd );
-                bus_ctrl_fd = -1;
-            }
-            pthread_mutex_unlock( &gamepad_lock );
-            return 0;
-        }
+        do {
+            ret = recv( fd, &msg, sizeof(msg), MSG_DONTWAIT );
+        } while (ret < 0 && errno == EINTR);
 
-        if ((size_t)ret >= sizeof(msg) && msg.type == ANDROID_GP_MSG_RUMBLE && host_looper_env)
+        if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
         {
-            device_call_gamepad_rumble( host_looper_env, (int)msg.id,
+            pthread_mutex_unlock( &gamepad_lock );
+            break;
+        }
+        if (ret <= 0)
+        {
+            if (host_looper) pALooper_removeFd( host_looper, fd );
+            close( fd );
+            bus_ctrl_fd = -1;
+            pthread_mutex_unlock( &gamepad_lock );
+            return 0;
+        }
+        env = host_looper_env;
+        pthread_mutex_unlock( &gamepad_lock );
+
+        if ((size_t)ret >= sizeof(msg) && msg.type == ANDROID_GP_MSG_RUMBLE && env)
+        {
+            device_call_gamepad_rumble( env, (int)msg.id,
                                         (int)msg.u.rumble.low_freq,
                                         (int)msg.u.rumble.high_freq,
                                         (int)msg.u.rumble.duration_ms );

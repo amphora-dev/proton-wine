@@ -30,6 +30,7 @@
 #include <poll.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -127,6 +128,7 @@ struct presenter
     LONG             ref;
     HWND             hwnd;
     int              socket;
+    int              wake_fd;     /* eventfd to wake presenter_thread when surface state changes */
     pthread_mutex_t  lock;
     ANativeWindow   *window;      /* surface of the client view, NULL while it has none */
     ASurfaceControl *layer;       /* our layer in it */
@@ -156,6 +158,16 @@ static struct list presenters = LIST_INIT( presenters );
 static pthread_mutex_t presenters_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static const struct frame no_frame = { 0, -1, -1, 0 };
+
+static void presenter_wake( struct presenter *presenter )
+{
+    if (presenter->wake_fd >= 0)
+    {
+        uint64_t one = 1;
+        ssize_t ret = write( presenter->wake_fd, &one, sizeof(one) );
+        (void)ret;
+    }
+}
 
 static void release_swapchain( struct swapchain *swapchain )
 {
@@ -200,6 +212,7 @@ static void presenter_release( struct presenter *presenter )
     if (presenter->shown.fence >= 0) close( presenter->shown.fence );
     if (presenter->waiting.fence >= 0) close( presenter->waiting.fence );
     for (i = 0; i < presenter->held_count; i++) if (presenter->held[i].fence >= 0) close( presenter->held[i].fence );
+    if (presenter->wake_fd >= 0) close( presenter->wake_fd );
     close( presenter->socket );
     pthread_mutex_destroy( &presenter->lock );
     free( presenter );
@@ -457,9 +470,20 @@ static void handle_destroy( struct presenter *presenter, const struct present_me
 static void *presenter_thread( void *arg )
 {
     struct presenter *presenter = arg;
-    struct pollfd pfd = { .fd = presenter->socket, .events = POLLIN };
+    struct pollfd pfds[2];
+    int nfds;
     struct present_message msg;
     int fd, ret = 0;
+
+    pfds[0].fd = presenter->socket;
+    pfds[0].events = POLLIN;
+    nfds = 1;
+    if (presenter->wake_fd >= 0)
+    {
+        pfds[1].fd = presenter->wake_fd;
+        pfds[1].events = POLLIN;
+        nfds = 2;
+    }
 
     for (;;)
     {
@@ -467,7 +491,7 @@ static void *presenter_thread( void *arg )
         ret = presenter->held_count ? HELD_FRAME_INTERVAL : -1;
         pthread_mutex_unlock( &presenter->lock );
 
-        if (!(ret = poll( &pfd, 1, ret )))
+        if (!(ret = poll( pfds, nfds, ret )))
         {
             pthread_mutex_lock( &presenter->lock );
             if (!presenter->layer) release_held_frame( presenter );
@@ -475,7 +499,15 @@ static void *presenter_thread( void *arg )
             continue;
         }
         if (ret < 0 && errno == EINTR) continue;
-        if (ret < 0 || present_recv( presenter->socket, &msg, &fd, FALSE ) != 1) break;
+        if (ret < 0) break;
+        if (nfds > 1 && (pfds[1].revents & POLLIN))
+        {
+            uint64_t val;
+            ssize_t r = read( presenter->wake_fd, &val, sizeof(val) );
+            (void)r;
+            if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        }
+        if (present_recv( presenter->socket, &msg, &fd, FALSE ) != 1) break;
         ret = 0;
 
         pthread_mutex_lock( &presenter->lock );
@@ -552,6 +584,7 @@ void present_surface_changed( HWND hwnd, struct ANativeWindow *window )
         pthread_mutex_lock( &presenter->lock );
         if (presenter->window != window)
         {
+            int prev_held = presenter->held_count;
             remove_layer( presenter );
             /* no completion is owed for a layer that is gone */
             presenter->in_flight = FALSE;
@@ -559,6 +592,7 @@ void present_surface_changed( HWND hwnd, struct ANativeWindow *window )
             if (presenter->window) pANativeWindow_release( presenter->window );
             if ((presenter->window = window)) pANativeWindow_acquire( window );
             create_layer( presenter );
+            if (!prev_held && presenter->held_count) presenter_wake( presenter );
         }
         pthread_mutex_unlock( &presenter->lock );
     }
@@ -583,6 +617,7 @@ int present_connect( HWND hwnd, struct ANativeWindow *window )
     presenter->ref = 1;
     presenter->hwnd = hwnd;
     presenter->socket = fds[0];
+    presenter->wake_fd = eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
     presenter->shown = no_frame;
     presenter->waiting = no_frame;
     pthread_mutex_init( &presenter->lock, NULL );

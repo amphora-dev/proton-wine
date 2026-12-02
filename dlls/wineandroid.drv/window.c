@@ -257,8 +257,8 @@ void surface_changed( JNIEnv *env, jobject obj, jint win, jobject surface, jbool
     }
     else if (client)
     {
-        /* the view lost its surface: nothing for the window to redraw, the layer is the presenter's */
-        present_surface_changed( data.surface.hwnd, NULL );
+        /* the view lost its surface: drop the stale native window so new surfaces do not attach to it */
+        register_native_window( data.surface.hwnd, NULL, TRUE );
         return;
     }
     data.type = SURFACE_CHANGED;

@@ -91,7 +91,7 @@ static inline struct android_gamepad_device *impl_from_unix_device(struct unix_d
     return CONTAINING_RECORD(iface, struct android_gamepad_device, unix_device);
 }
 
-static void wake_poll_loop(void)
+static void wake_poll_loop_locked(void)
 {
     uint64_t one = 1;
     ssize_t ret;
@@ -197,11 +197,19 @@ static void send_rumble_nonblocking(uint32_t id, uint16_t low_freq, uint16_t hig
 static void android_device_destroy(struct unix_device *iface)
 {
     struct android_gamepad_device *impl = impl_from_unix_device(iface);
+    int memfd, eventfd;
+
+    pthread_mutex_lock(&android_cs);
+    memfd = impl->memfd;
+    eventfd = impl->eventfd;
+    impl->memfd = -1;
+    impl->eventfd = -1;
+    pthread_mutex_unlock(&android_cs);
 
     if (impl->shm && impl->shm != MAP_FAILED)
         munmap((void *)impl->shm, ANDROID_GAMEPAD_SHM_SIZE);
-    if (impl->memfd >= 0) close(impl->memfd);
-    if (impl->eventfd >= 0) close(impl->eventfd);
+    if (memfd >= 0) close(memfd);
+    if (eventfd >= 0) close(eventfd);
 }
 
 static NTSTATUS android_device_start(struct unix_device *iface)
@@ -210,8 +218,8 @@ static NTSTATUS android_device_start(struct unix_device *iface)
 
     pthread_mutex_lock(&android_cs);
     impl->started = TRUE;
+    wake_poll_loop_locked();
     pthread_mutex_unlock(&android_cs);
-    wake_poll_loop();
     return STATUS_SUCCESS;
 }
 
@@ -228,6 +236,7 @@ static void android_device_stop(struct unix_device *iface)
         impl->unix_device.entry.next = NULL;
         impl->unix_device.entry.prev = NULL;
     }
+    wake_poll_loop_locked();
     pthread_mutex_unlock(&android_cs);
 }
 
@@ -710,12 +719,13 @@ NTSTATUS android_bus_wait(void *args)
             unsigned int slot_idx = i - (nfds - dev_count);
             if (pfds[i].revents & POLLIN)
             {
-                uint64_t val;
-                ssize_t r = read(pfds[i].fd, &val, sizeof(val));
-                (void)r;
-                if ((impl = find_device_by_id_locked(dev_ids[slot_idx])) && impl->started)
+                if ((impl = find_device_by_id_locked(dev_ids[slot_idx])) &&
+                    impl->started && impl->eventfd == pfds[i].fd)
                 {
+                    uint64_t val;
+                    ssize_t r = read(impl->eventfd, &val, sizeof(val));
                     struct android_gamepad_state st;
+                    (void)r;
                     if (read_shm_snapshot(impl->shm, &st))
                         apply_state_to_report(impl, &st);
                 }
@@ -729,8 +739,8 @@ NTSTATUS android_bus_stop(void *args)
 {
     pthread_mutex_lock(&android_cs);
     stop_requested = TRUE;
+    wake_poll_loop_locked();
     pthread_mutex_unlock(&android_cs);
-    wake_poll_loop();
     return STATUS_SUCCESS;
 }
 

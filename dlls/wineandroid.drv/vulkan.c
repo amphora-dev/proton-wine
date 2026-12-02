@@ -50,6 +50,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -325,17 +326,21 @@ static void load_hal_driver( const char *path, PFN_vkGetInstanceProcAddr *instan
         !module->id || strcmp( module->id, "vulkan" ) || !module->methods || !module->methods->open)
     {
         ERR( "%s is not a Vulkan HAL module\n", debugstr_a(path) );
+        dlclose( handle );
         return;
     }
     if ((ret = module->methods->open( module, "vk0", &device )) || !device || device->tag != HARDWARE_DEVICE_TAG)
     {
         ERR( "failed to open the Vulkan device of %s, error %d\n", debugstr_a(path), ret );
+        dlclose( handle );
         return;
     }
     if (!(*instance_proc_addr = ((struct hwvulkan_device *)device)->GetInstanceProcAddr))
     {
         ERR( "%s has no vkGetInstanceProcAddr\n", debugstr_a(path) );
         *instance_proc_addr = no_driver_get_instance_proc_addr;
+        if (device->close) device->close( device );
+        dlclose( handle );
         return;
     }
     hal_module = module;
@@ -361,6 +366,7 @@ enum frame_rate
     FRAME_RATE_LIMITED,
 };
 
+static pthread_once_t frame_rate_once = PTHREAD_ONCE_INIT;
 static enum frame_rate frame_rate;
 static unsigned int frame_rate_limit;   /* frames per second, for FRAME_RATE_LIMITED */
 
@@ -383,9 +389,7 @@ static void init_frame_rate(void)
 /* Whether a swapchain created with this present mode shows every frame. */
 static BOOL shows_every_frame( VkPresentModeKHR mode )
 {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-
-    pthread_once( &once, init_frame_rate );
+    pthread_once( &frame_rate_once, init_frame_rate );
     switch (frame_rate)
     {
     case FRAME_RATE_SCREEN:
@@ -401,9 +405,7 @@ static BOOL shows_every_frame( VkPresentModeKHR mode )
 /* Whether overtaken frames complete immediately on their GPU render fence instead of waiting for display VSync. */
 static BOOL is_immediate_present( VkPresentModeKHR mode )
 {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-
-    pthread_once( &once, init_frame_rate );
+    pthread_once( &frame_rate_once, init_frame_rate );
     if (frame_rate == FRAME_RATE_UNLIMITED) return TRUE;
     if (frame_rate != FRAME_RATE_APPLICATION) return FALSE;
     return mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
@@ -875,8 +877,11 @@ failed:
 
 static void android_vkDestroyDevice( VkDevice handle, const VkAllocationCallbacks *allocator )
 {
-    PFN_vkDestroyDevice destroy = (void *)host_vkGetDeviceProcAddr( handle, "vkDestroyDevice" );
+    PFN_vkDestroyDevice destroy;
     struct device *device;
+
+    if (!handle) return;
+    destroy = (void *)host_vkGetDeviceProcAddr( handle, "vkDestroyDevice" );
 
     if ((device = find_device( handle )))
     {
@@ -1645,7 +1650,18 @@ static VkResult signal_acquire( struct device *device, int fence, VkSemaphore se
     /* a successful import owns the descriptor; -1 imports as already signaled */
     if (semaphore_handle)
     {
-        semaphore_info.fd = (fence >= 0 && fence_handle) ? dup( fence ) : fence;
+        if (fence >= 0 && fence_handle)
+        {
+            semaphore_info.fd = fcntl( fence, F_DUPFD_CLOEXEC, 0 );
+            if (semaphore_info.fd < 0)
+            {
+                ERR( "failed to dup release fence: %s\n", strerror( errno ) );
+                close( fence );
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        }
+        else semaphore_info.fd = fence;
+
         if ((res = device->p_vkImportSemaphoreFdKHR( device->handle, &semaphore_info )))
         {
             ERR( "vkImportSemaphoreFdKHR failed, res %d\n", res );
@@ -1714,8 +1730,8 @@ static VkResult wait_surface_locked( struct surface *surface, BOOL has_deadline,
         struct pollfd pfds[2];
         struct timespec rem;
         const struct timespec *tsp = NULL;
-        int sock_dup = dup( surface->socket );
-        int wake_dup = surface->wake_fd >= 0 ? dup( surface->wake_fd ) : -1;
+        int sock_dup = fcntl( surface->socket, F_DUPFD_CLOEXEC, 0 );
+        int wake_dup = surface->wake_fd >= 0 ? fcntl( surface->wake_fd, F_DUPFD_CLOEXEC, 0 ) : -1;
         int nfds = 1, pret;
 
         if (sock_dup < 0)
@@ -2009,8 +2025,8 @@ static VkResult wait_for_present( struct swapchain *swapchain, uint64_t present_
         {
             if (swapchain->pending_presents[i].id >= present_id)
             {
-                fence_dup = dup( swapchain->pending_presents[i].fence );
-                retire_dup = swapchain->retire_fd >= 0 ? dup( swapchain->retire_fd ) : -1;
+                fence_dup = fcntl( swapchain->pending_presents[i].fence, F_DUPFD_CLOEXEC, 0 );
+                retire_dup = swapchain->retire_fd >= 0 ? fcntl( swapchain->retire_fd, F_DUPFD_CLOEXEC, 0 ) : -1;
                 break;
             }
         }

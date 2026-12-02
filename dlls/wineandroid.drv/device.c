@@ -471,7 +471,15 @@ void register_native_window( HWND hwnd, struct ANativeWindow *win, BOOL opengl )
     pthread_mutex_lock(&dispatch_ioctl_lock);
     data = get_native_win_data( hwnd, opengl );
 
-    if (!win) goto end;  /* do nothing and hold on to the window until we get a new surface */
+    if (!win)
+    {
+        if (opengl)
+        {
+            if (data) release_native_window( data );
+            present_surface_changed( hwnd, NULL );
+        }
+        goto end;  /* whole window: hold on to the window until we get a new surface */
+    }
 
     if (!data || data->parent == win)
     {
@@ -500,8 +508,10 @@ static jobject load_java_method( JNIEnv* env, jmethodID *method, const char *nam
 
         class = (*env)->GetObjectClass( env, java_object );
         *method = (*env)->GetMethodID( env, class, name, args );
+        (*env)->DeleteLocalRef( env, class );
         if (!*method)
         {
+            (*env)->ExceptionClear( env );
             LOG( FIXME, "method %s not found\n", name );
             return NULL;
         }
