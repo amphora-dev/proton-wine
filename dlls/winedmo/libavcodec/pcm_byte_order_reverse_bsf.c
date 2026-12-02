@@ -24,7 +24,7 @@
 #include "config.h"
 #include "unix_private.h"
 
-#ifdef HAVE_FFMPEG
+#if defined(HAVE_FFMPEG) && LIBAVCODEC_VERSION_MAJOR < 59
 
 #define IS_EMPTY(pkt) (!(pkt)->data && !(pkt)->side_data_elems)
 
