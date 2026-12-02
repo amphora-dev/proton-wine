@@ -276,7 +276,9 @@ NTSTATUS wg_init_gstreamer(void *arg)
     if (params->err_on)
         setenv("GST_DEBUG", "1", FALSE);
     setenv("GST_DEBUG_NO_COLOR", "1", FALSE);
+#ifndef __ANDROID__
     setenv("GST_GL_WINDOW", "x11", 1);
+#endif
 
     /* GStreamer installs a temporary SEGV handler when it loads plugins
      * to initialize its registry calling exit(-1) when any fault is caught.
@@ -323,13 +325,19 @@ NTSTATUS wg_init_gstreamer(void *arg)
     if (!gst_element_register_winegstreamerstepper(NULL))
         GST_ERROR("Failed to register the stepper element");
 
+#ifndef __ANDROID__
     if (!(gl_display = gst_gl_display_new()))
         GST_ERROR("Failed to create OpenGL display");
+#endif
 
-    if (!media_converter_init())
+    if (getenv("MEDIACONV_VIDEO_TRANSCODED_FILE") || getenv("MEDIACONV_AUDIO_TRANSCODED_FILE") ||
+            getenv("MEDIACONV_BLANK_VIDEO_FILE") || getenv("MEDIACONV_BLANK_AUDIO_FILE"))
     {
-        GST_ERROR("Failed to init media converter.");
-        return STATUS_UNSUCCESSFUL;
+        if (!media_converter_init())
+        {
+            GST_ERROR("Failed to init media converter.");
+            return STATUS_UNSUCCESSFUL;
+        }
     }
 
     return STATUS_SUCCESS;

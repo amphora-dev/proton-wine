@@ -38,6 +38,9 @@ struct stream
 {
     AVBSFContext *filter;
     BOOL eos;
+#if LIBAVCODEC_VERSION_MAJOR >= 59
+    UINT reverse_pcm_bytes;
+#endif
 };
 
 struct demuxer
@@ -120,6 +123,22 @@ static BOOL codec_is_big_endian_pcm(enum AVCodecID codec_id)
     }
 }
 
+#if LIBAVCODEC_VERSION_MAJOR >= 59
+static enum AVCodecID reverse_pcm_codec_id(enum AVCodecID codec_id)
+{
+    switch (codec_id)
+    {
+    case AV_CODEC_ID_PCM_S16BE: return AV_CODEC_ID_PCM_S16LE;
+    case AV_CODEC_ID_PCM_S24BE: return AV_CODEC_ID_PCM_S24LE;
+    case AV_CODEC_ID_PCM_S32BE: return AV_CODEC_ID_PCM_S32LE;
+    case AV_CODEC_ID_PCM_S64BE: return AV_CODEC_ID_PCM_S64LE;
+    case AV_CODEC_ID_PCM_F32BE: return AV_CODEC_ID_PCM_F32LE;
+    case AV_CODEC_ID_PCM_F64BE: return AV_CODEC_ID_PCM_F64LE;
+    default: return codec_id;
+    }
+}
+#endif
+
 static NTSTATUS demuxer_create_streams( struct demuxer *demuxer )
 {
     UINT i;
@@ -145,10 +164,22 @@ static NTSTATUS demuxer_create_streams( struct demuxer *demuxer )
         else if (codec_is_big_endian_pcm(par->codec_id))
         {
             /* WAVEFORMATEX does not contain endianness info, so this needs to be converted here. */
+#if LIBAVCODEC_VERSION_MAJOR >= 59
+            if (!(par->bits_per_coded_sample % 8u) && par->bits_per_coded_sample >= 16)
+            {
+                av_bsf_get_null_filter( &stream->filter );
+                avcodec_parameters_copy( stream->filter->par_in, par );
+                avcodec_parameters_copy( stream->filter->par_out, par );
+                stream->filter->par_out->codec_id = reverse_pcm_codec_id( par->codec_id );
+                stream->reverse_pcm_bytes = par->bits_per_coded_sample / 8u;
+                continue;
+            }
+#else
             if (av_bsf_alloc( &ff_pcm_byte_order_reverse_bsf, &stream->filter ) < 0) return STATUS_UNSUCCESSFUL;
             avcodec_parameters_copy( stream->filter->par_in, par );
             av_bsf_init( stream->filter );
             continue;
+#endif
         }
 
         av_bsf_get_null_filter( &stream->filter );
@@ -408,6 +439,26 @@ NTSTATUS demuxer_read( void *arg )
     sample->dts = get_stream_time( stream, packet->dts );
     sample->duration = get_stream_time( stream, packet->duration );
     if (packet->flags & AV_PKT_FLAG_KEY) sample->flags |= SAMPLE_FLAG_SYNC_POINT;
+#if LIBAVCODEC_VERSION_MAJOR >= 59
+    if (demuxer->streams[packet->stream_index].reverse_pcm_bytes > 1)
+    {
+        UINT bps = demuxer->streams[packet->stream_index].reverse_pcm_bytes;
+        const uint8_t *src = packet->data;
+        const uint8_t *end = src + (packet->size / bps) * bps;
+        uint8_t *dst = (uint8_t *)(UINT_PTR)sample->data;
+        UINT i;
+
+        while (src < end)
+        {
+            for (i = 0; i < bps; ++i) dst[i] = src[bps - i - 1];
+            src += bps;
+            dst += bps;
+        }
+        if (src < packet->data + packet->size)
+            memcpy( dst, src, (packet->data + packet->size) - src );
+    }
+    else
+#endif
     memcpy( (void *)(UINT_PTR)sample->data, packet->data, packet->size );
     params->stream = packet->stream_index;
     av_packet_free( &packet );
