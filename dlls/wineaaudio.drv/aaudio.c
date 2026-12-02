@@ -543,6 +543,16 @@ static HRESULT aaudio_open_backend(struct aaudio_stream *stream)
         return AUDCLNT_E_UNSUPPORTED_FORMAT;
     }
 
+    if (AAudioStream_getFormat(s) != stream->aa_format ||
+        AAudioStream_getChannelCount(s) != (int32_t)stream->fmt->nChannels)
+    {
+        WARN("AAudio stream format mismatch: got fmt=%d ch=%d, want fmt=%d ch=%u\n",
+             (int)AAudioStream_getFormat(s), AAudioStream_getChannelCount(s),
+             (int)stream->aa_format, (unsigned)stream->fmt->nChannels);
+        AAudioStream_close(s);
+        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    }
+
     burst = AAudioStream_getFramesPerBurst(s);
     cap = AAudioStream_getBufferCapacityInFrames(s);
     if (burst <= 0) burst = 192;
@@ -775,14 +785,24 @@ static NTSTATUS aaudio_create_stream(void *args)
         break;
     }
 
-    stream->period = params->period > 0 ? params->period : def_period;
-    stream->period_frames = muldiv((int)stream->period, (int)stream->fmt->nSamplesPerSec, 10000000);
-    if (stream->period_frames == 0)
-        stream->period_frames = max(1u, (UINT32)muldiv((int)def_period, (int)stream->fmt->nSamplesPerSec, 10000000));
+    stream->period = (params->period > 0 && params->period <= 100000000LL) ? params->period : def_period;
+    {
+        UINT64 pframes = ((UINT64)stream->period * stream->fmt->nSamplesPerSec + 5000000ULL) / 10000000ULL;
+        UINT64 dframes;
+        REFERENCE_TIME dur = params->duration;
 
-    stream->bufsize_frames = muldiv((int)params->duration, (int)stream->fmt->nSamplesPerSec, 10000000);
-    if (stream->bufsize_frames < stream->period_frames)
-        stream->bufsize_frames = stream->period_frames;
+        if (pframes == 0)
+            pframes = max(1ULL, ((UINT64)def_period * stream->fmt->nSamplesPerSec + 5000000ULL) / 10000000ULL);
+        if (pframes > 0x0fffffffULL) pframes = 0x0fffffffULL;
+        stream->period_frames = (UINT32)pframes;
+
+        if (dur < 0) dur = stream->period;
+        if (dur > 600000000LL) dur = 600000000LL; /* cap at 60 s */
+        dframes = ((UINT64)dur * stream->fmt->nSamplesPerSec + 5000000ULL) / 10000000ULL;
+        if (dframes < pframes) dframes = pframes;
+        if (dframes > 0x0fffffffULL) dframes = 0x0fffffffULL;
+        stream->bufsize_frames = (UINT32)dframes;
+    }
     if (params->share == AUDCLNT_SHAREMODE_EXCLUSIVE && stream->bufsize_frames >= stream->period_frames)
         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
 
@@ -992,7 +1012,7 @@ static NTSTATUS aaudio_timer_loop(void *args)
     struct timer_loop_params *params = args;
     struct aaudio_stream *stream = handle_get_stream(params->stream);
     LARGE_INTEGER delay, next, last;
-    int adjust;
+    LONGLONG adjust;
 
     delay.QuadPart = -stream->period;
     NtQueryPerformanceCounter(&last, NULL);
@@ -1041,14 +1061,22 @@ static NTSTATUS aaudio_timer_loop(void *args)
         NtDelayExecution(FALSE, &delay);
         NtQueryPerformanceCounter(&last, NULL);
 
-        adjust = (int)(next.QuadPart - last.QuadPart);
-        if (adjust > stream->period / 2)
-            adjust = (int)(stream->period / 2);
-        else if (adjust < -(stream->period / 2))
-            adjust = -(int)(stream->period / 2);
+        if (last.QuadPart - next.QuadPart > stream->period)
+        {
+            next.QuadPart = last.QuadPart + stream->period;
+            delay.QuadPart = -stream->period;
+        }
+        else
+        {
+            adjust = next.QuadPart - last.QuadPart;
+            if (adjust > stream->period / 2)
+                adjust = stream->period / 2;
+            else if (adjust < -(stream->period / 2))
+                adjust = -(stream->period / 2);
 
-        delay.QuadPart = -(stream->period + adjust);
-        next.QuadPart += stream->period;
+            delay.QuadPart = -(stream->period + adjust);
+            next.QuadPart += stream->period;
+        }
     }
 
     return STATUS_SUCCESS;
@@ -1297,15 +1325,14 @@ static NTSTATUS aaudio_get_position(void *args)
         pos *= stream->fmt->nBlockAlign;
 
     *params->pos = pos;
+    pthread_mutex_unlock(&stream->lock);
 
     if (params->qpctime)
     {
-        LARGE_INTEGER stamp, freq;
-        NtQueryPerformanceCounter(&stamp, &freq);
-        *params->qpctime = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+        LARGE_INTEGER stamp;
+        NtQueryPerformanceCounter(&stamp, NULL);
+        *params->qpctime = stamp.QuadPart;
     }
-
-    pthread_mutex_unlock(&stream->lock);
 
     params->result = S_OK;
     return STATUS_SUCCESS;
