@@ -47,6 +47,7 @@
 # include <arpa/inet.h>
 # include <ctype.h>
 # include <errno.h>
+# include <net/if.h>
 # include <poll.h>
 # include <stdint.h>
 # include <sys/socket.h>
@@ -399,6 +400,7 @@ static void android_add_server_str( struct android_resolv_conf *conf, const char
         struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
         sin6->sin6_family = AF_INET6;
         sin6->sin6_port = htons( 53 );
+        if (pct && pct[1]) sin6->sin6_scope_id = if_nametoindex( pct + 1 );
         conf->servers[conf->server_count++] = ss;
     }
 }
@@ -546,7 +548,7 @@ static int android_query_udp( const struct sockaddr_storage *srv, const BYTE *re
     socklen_t slen = (srv->ss_family == AF_INET6) ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
     int fd, attempt;
 
-    fd = socket( srv->ss_family, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP );
+    fd = socket( srv->ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP );
     if (fd < 0) return -1;
     if (connect( fd, (const struct sockaddr *)srv, slen ) < 0)
     {
@@ -557,7 +559,11 @@ static int android_query_udp( const struct sockaddr_storage *srv, const BYTE *re
     for (attempt = 0; attempt < ANDROID_UDP_RETRIES; attempt++)
     {
         int64_t deadline = android_monotonic_ms() + ANDROID_UDP_TIMEOUT_MS;
-        ssize_t sent = send( fd, req, req_len, MSG_NOSIGNAL );
+        ssize_t sent;
+
+        do {
+            sent = send( fd, req, req_len, MSG_NOSIGNAL );
+        } while (sent < 0 && errno == EINTR);
         if (sent != (ssize_t)req_len) break;
 
         for (;;)
@@ -566,10 +572,10 @@ static int android_query_udp( const struct sockaddr_storage *srv, const BYTE *re
             ssize_t n;
 
             if (pr <= 0) break;
-            n = recv( fd, resp, resp_cap, 0 );
+            n = recv( fd, resp, resp_cap, MSG_DONTWAIT );
             if (n < 0)
             {
-                if (errno == EINTR) continue;
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 close( fd );
                 return -1;
             }
@@ -847,7 +853,7 @@ static NTSTATUS resolv_query( void *args )
     struct android_resolv_conf conf;
     const struct sockaddr_storage *servers;
     DWORD server_count;
-    DNS_STATUS ret = DNS_ERROR_RCODE_NAME_ERROR;
+    DNS_STATUS ret;
 
     android_load_resolv_conf( &conf );
     if (tl_override_count > 0)
