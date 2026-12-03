@@ -26,6 +26,7 @@
 
 #include "config.h"
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -104,6 +105,8 @@ struct aaudio_stream
     BOOL playing;
     BOOL ever_filled;
     BOOL in_underrun;
+    BOOL underrun_counts;
+    UINT32 starved_frames;
     BOOL mute;
     BOOL unity_volume;
     float channel_vols[AAUDIO_MAX_CHANNELS];
@@ -527,6 +530,11 @@ static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *aa_stream, voi
         {
             do_fade_in = TRUE;
             stream->in_underrun = FALSE;
+            if (stream->underrun_counts &&
+                stream->starved_frames <= (UINT32)(stream->frames_per_burst * stream->max_bursts))
+                __atomic_fetch_add(&stream->wine_underruns, 1, __ATOMIC_RELAXED);
+            stream->starved_frames = 0;
+            stream->underrun_counts = FALSE;
         }
 
         stream->consumed_since_wake += to_copy;
@@ -539,14 +547,21 @@ static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *aa_stream, voi
 
     if (stream->playing && to_copy < nframes)
     {
+        UINT32 missing = nframes - to_copy;
         if (to_copy > 0)
             do_fade_out = TRUE;
-        if (stream->ever_filled)
+        if (!stream->in_underrun)
         {
-            __atomic_fetch_add(&stream->wine_underruns, 1, __ATOMIC_RELAXED);
-            should_wake = TRUE;
+            stream->in_underrun = TRUE;
+            stream->starved_frames = 0;
+            stream->underrun_counts = stream->ever_filled;
+            if (stream->ever_filled)
+                should_wake = TRUE;
         }
-        stream->in_underrun = TRUE;
+        if (UINT32_MAX - stream->starved_frames > missing)
+            stream->starved_frames += missing;
+        else
+            stream->starved_frames = UINT32_MAX;
     }
 
     pthread_mutex_unlock(&stream->lock);
@@ -1103,6 +1118,8 @@ static NTSTATUS aaudio_reset(void *args)
         stream->consumed_since_wake = 0;
         stream->ever_filled = FALSE;
         stream->in_underrun = FALSE;
+        stream->underrun_counts = FALSE;
+        stream->starved_frames = 0;
         params->result = S_OK;
     }
 
@@ -1132,8 +1149,14 @@ static NTSTATUS aaudio_timer_loop(void *args)
     LONGLONG adjust;
     int period_ms;
 
-    /* Protect the audio feeder thread from shader-compilation CPU contention. */
-    setpriority(PRIO_PROCESS, 0, -10);
+    /* Protect the audio feeder thread from shader-compilation CPU contention
+     * without lowering priority if wineserver already raised it (e.g. -19). */
+    errno = 0;
+    {
+        int cur_prio = getpriority(PRIO_PROCESS, 0);
+        if (errno == 0 && cur_prio > -10)
+            setpriority(PRIO_PROCESS, 0, -10);
+    }
 
     period_ms = (int)((stream->period + 9999LL) / 10000LL);
     if (period_ms < 2) period_ms = 2;
