@@ -700,7 +700,7 @@ unsigned int get_section_alignment(void)
     {
     case CPU_ARM64:
     case CPU_ARM64EC:
-        return 0x10000;
+        return 0x4000;
     default:
         return 0x1000;
     }

@@ -2037,7 +2037,7 @@ int main(int argc, char **argv)
     if (output && strendswith( output, ".fake" )) fake_module = true;
 
     if (!section_align)
-        section_align = (target.cpu == CPU_ARM64 || target.cpu == CPU_ARM64EC) ? "0x10000" : "0x1000";
+        section_align = (target.cpu == CPU_ARM64 || target.cpu == CPU_ARM64EC) ? "0x4000" : "0x1000";
 
     if (!file_align) file_align = section_align;
 
