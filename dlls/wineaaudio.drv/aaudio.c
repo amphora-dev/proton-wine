@@ -31,6 +31,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <unistd.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <pthread.h>
 #include <aaudio/AAudio.h>
 
@@ -86,6 +90,11 @@ struct aaudio_stream
     int32_t target_bursts;
     int32_t max_bursts;
     int32_t last_xrun_count;
+    uint32_t wine_underruns;      /* atomic: ring underruns seen in RT cb */
+    uint32_t last_wine_underruns; /* timer_loop only */
+    int64_t next_grow_qpc;        /* timer_loop cooldown for burst growth */
+    int wake_fd;                  /* eventfd signaled by RT cb on consumption */
+    UINT32 consumed_since_wake;
 
     EDataFlow flow;
     DWORD flags;
@@ -93,6 +102,8 @@ struct aaudio_stream
     HANDLE event;
 
     BOOL playing;
+    BOOL ever_filled;
+    BOOL in_underrun;
     BOOL mute;
     BOOL unity_volume;
     float channel_vols[AAUDIO_MAX_CHANNELS];
@@ -439,19 +450,56 @@ static void convert_and_scale(const struct aaudio_stream *stream, void *dst,
     }
 }
 
+/* RT-safe linear fade ramp (~1.3 ms at 48 kHz) to suppress audible clicks on
+ * underrun entry and recovery. Runs on AAudio's RT thread: no syscalls/logs. */
+#define AAUDIO_RAMP_FRAMES 64
+
+static void apply_ramp(void *audio_data, aaudio_format_t fmt, UINT32 channels,
+                       UINT32 start_frame, UINT32 count, BOOL fade_in)
+{
+    UINT32 i, c;
+    if (count == 0)
+        return;
+
+    if (fmt == AAUDIO_FORMAT_PCM_FLOAT)
+    {
+        float *samples = (float *)audio_data + start_frame * channels;
+        for (i = 0; i < count; i++)
+        {
+            float g = fade_in ? ((float)(i + 1) / (float)count)
+                              : ((float)(count - 1 - i) / (float)count);
+            for (c = 0; c < channels; c++)
+                samples[i * channels + c] *= g;
+        }
+    }
+    else if (fmt == AAUDIO_FORMAT_PCM_I16)
+    {
+        int16_t *samples = (int16_t *)audio_data + start_frame * channels;
+        for (i = 0; i < count; i++)
+        {
+            float g = fade_in ? ((float)(i + 1) / (float)count)
+                              : ((float)(count - 1 - i) / (float)count);
+            for (c = 0; c < channels; c++)
+                samples[i * channels + c] = (int16_t)((float)samples[i * channels + c] * g);
+        }
+    }
+}
+
 /* AAudio real-time data callback.
  * Runs on a non-Wine thread (no TEB): NEVER call any Wine/ntdll API here. */
 static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *aa_stream, void *user,
                                                     void *audio_data, int32_t num_frames)
 {
     struct aaudio_stream *stream = user;
-    UINT32 nframes, to_copy = 0, first_frames, src_align, out_align;
+    UINT32 nframes, to_copy = 0, first_frames, src_align, out_align, channels;
+    BOOL should_wake = FALSE, do_fade_in = FALSE, do_fade_out = FALSE;
 
     if (num_frames <= 0)
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
 
     nframes = (UINT32)num_frames;
     out_align = stream->out_frame_bytes;
+    channels = stream->fmt->nChannels;
 
     pthread_mutex_lock(&stream->lock);
 
@@ -474,12 +522,52 @@ static aaudio_data_callback_result_t aaudio_data_cb(AAudioStream *aa_stream, voi
 
         stream->lcl_offs_frames = (stream->lcl_offs_frames + to_copy) % stream->bufsize_frames;
         stream->held_frames -= to_copy;
+
+        if (stream->in_underrun)
+        {
+            do_fade_in = TRUE;
+            stream->in_underrun = FALSE;
+        }
+
+        stream->consumed_since_wake += to_copy;
+        if (stream->consumed_since_wake >= stream->period_frames)
+        {
+            stream->consumed_since_wake %= stream->period_frames;
+            should_wake = TRUE;
+        }
+    }
+
+    if (stream->playing && to_copy < nframes)
+    {
+        if (to_copy > 0)
+            do_fade_out = TRUE;
+        if (stream->ever_filled)
+        {
+            __atomic_fetch_add(&stream->wine_underruns, 1, __ATOMIC_RELAXED);
+            should_wake = TRUE;
+        }
+        stream->in_underrun = TRUE;
     }
 
     pthread_mutex_unlock(&stream->lock);
 
+    if (do_fade_in && to_copy > 0)
+        apply_ramp(audio_data, stream->aa_format, channels, 0, min(to_copy, AAUDIO_RAMP_FRAMES), TRUE);
+    if (do_fade_out && to_copy > 0)
+    {
+        UINT32 ramp = min(to_copy, AAUDIO_RAMP_FRAMES);
+        apply_ramp(audio_data, stream->aa_format, channels, to_copy - ramp, ramp, FALSE);
+    }
+
     if (nframes > to_copy)
         memset((BYTE *)audio_data + to_copy * out_align, 0, (nframes - to_copy) * out_align);
+
+    if (should_wake && stream->wake_fd >= 0)
+    {
+        uint64_t one = 1;
+        ssize_t ignored = write(stream->wake_fd, &one, sizeof(one));
+        (void)ignored;
+    }
 
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
@@ -739,6 +827,7 @@ static NTSTATUS aaudio_create_stream(void *args)
         params->result = E_OUTOFMEMORY;
         return STATUS_SUCCESS;
     }
+    stream->wake_fd = -1;
 
     {
         pthread_mutexattr_t attr;
@@ -750,6 +839,7 @@ static NTSTATUS aaudio_create_stream(void *args)
     pthread_mutex_init(&stream->aa_lock, NULL);
 
     stream->unity_volume = TRUE;
+    stream->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     for (i = 0; i < AAUDIO_MAX_CHANNELS; i++)
         stream->channel_vols[i] = 1.0f;
 
@@ -781,7 +871,7 @@ static NTSTATUS aaudio_create_stream(void *args)
     case AA_BUF_AUTO:
     default:
         stream->target_bursts = 4;
-        stream->max_bursts = 8;
+        stream->max_bursts = 12;
         break;
     }
 
@@ -799,7 +889,17 @@ static NTSTATUS aaudio_create_stream(void *args)
         if (dur < 0) dur = stream->period;
         if (dur > 600000000LL) dur = 600000000LL; /* cap at 60 s */
         dframes = ((UINT64)dur * stream->fmt->nSamplesPerSec + 5000000ULL) / 10000000ULL;
-        if (dframes < pframes) dframes = pframes;
+        if (params->share == AUDCLNT_SHAREMODE_SHARED)
+        {
+            /* Games often pass hnsBufferDuration=0 or 20ms in shared mode; ensure
+             * enough ring headroom to absorb mobile CPU scheduling bursts. */
+            UINT64 min_shared = (stream->buf_mode == AA_BUF_LOW) ? (pframes * 2ULL) : (pframes * 4ULL);
+            if (dframes < min_shared) dframes = min_shared;
+        }
+        else if (dframes < pframes)
+        {
+            dframes = pframes;
+        }
         if (dframes > 0x0fffffffULL) dframes = 0x0fffffffULL;
         stream->bufsize_frames = (UINT32)dframes;
     }
@@ -838,6 +938,8 @@ static NTSTATUS aaudio_create_stream(void *args)
     return STATUS_SUCCESS;
 
 fail:
+    if (stream->wake_fd >= 0)
+        close(stream->wake_fd);
     if (stream->local_buffer)
     {
         size = 0;
@@ -864,6 +966,12 @@ static NTSTATUS aaudio_release_stream(void *args)
     if (params->timer_thread)
     {
         __atomic_store_n(&stream->please_quit, 1, __ATOMIC_RELEASE);
+        if (stream->wake_fd >= 0)
+        {
+            uint64_t one = 1;
+            ssize_t ignored = write(stream->wake_fd, &one, sizeof(one));
+            (void)ignored;
+        }
         NtWaitForSingleObject(params->timer_thread, FALSE, NULL);
         NtClose(params->timer_thread);
     }
@@ -871,6 +979,12 @@ static NTSTATUS aaudio_release_stream(void *args)
     pthread_mutex_lock(&stream->aa_lock);
     aaudio_close_backend(stream);
     pthread_mutex_unlock(&stream->aa_lock);
+
+    if (stream->wake_fd >= 0)
+    {
+        close(stream->wake_fd);
+        stream->wake_fd = -1;
+    }
 
     if (stream->local_buffer)
     {
@@ -986,6 +1100,9 @@ static NTSTATUS aaudio_reset(void *args)
         stream->held_frames = 0;
         stream->lcl_offs_frames = 0;
         stream->wri_offs_frames = 0;
+        stream->consumed_since_wake = 0;
+        stream->ever_filled = FALSE;
+        stream->in_underrun = FALSE;
         params->result = S_OK;
     }
 
@@ -1011,11 +1128,19 @@ static NTSTATUS aaudio_timer_loop(void *args)
 {
     struct timer_loop_params *params = args;
     struct aaudio_stream *stream = handle_get_stream(params->stream);
-    LARGE_INTEGER delay, next, last;
+    LARGE_INTEGER delay, next, last, freq;
     LONGLONG adjust;
+    int period_ms;
+
+    /* Protect the audio feeder thread from shader-compilation CPU contention. */
+    setpriority(PRIO_PROCESS, 0, -10);
+
+    period_ms = (int)((stream->period + 9999LL) / 10000LL);
+    if (period_ms < 2) period_ms = 2;
+    else if (period_ms > 50) period_ms = 50;
 
     delay.QuadPart = -stream->period;
-    NtQueryPerformanceCounter(&last, NULL);
+    NtQueryPerformanceCounter(&last, &freq);
     next.QuadPart = last.QuadPart + stream->period;
 
     while (!__atomic_load_n(&stream->please_quit, __ATOMIC_ACQUIRE))
@@ -1031,21 +1156,35 @@ static NTSTATUS aaudio_timer_loop(void *args)
         }
         else if (stream->buf_mode == AA_BUF_AUTO)
         {
+            uint32_t wine_xruns = __atomic_load_n(&stream->wine_underruns, __ATOMIC_RELAXED);
             pthread_mutex_lock(&stream->aa_lock);
             if (stream->aa_stream && stream->target_bursts < stream->max_bursts)
             {
-                int32_t xruns = AAudioStream_getXRunCount(stream->aa_stream);
-                if (xruns > stream->last_xrun_count)
+                int32_t aa_xruns = AAudioStream_getXRunCount(stream->aa_stream);
+                BOOL aa_grew = aa_xruns > stream->last_xrun_count;
+                BOOL wine_grew = wine_xruns > stream->last_wine_underruns;
+
+                if (aa_grew || wine_grew)
                 {
-                    int32_t cap = AAudioStream_getBufferCapacityInFrames(stream->aa_stream);
-                    int32_t target;
-                    stream->last_xrun_count = xruns;
-                    stream->target_bursts++;
-                    target = stream->frames_per_burst * stream->target_bursts;
-                    if (cap > 0 && target > cap) target = cap;
-                    AAudioStream_setBufferSizeInFrames(stream->aa_stream, target);
-                    TRACE("XRun detected (%d), bumped buffer to %d bursts (%d frames)\n",
-                          xruns, stream->target_bursts, target);
+                    LARGE_INTEGER now;
+                    NtQueryPerformanceCounter(&now, NULL);
+                    stream->last_xrun_count = aa_xruns;
+                    stream->last_wine_underruns = wine_xruns;
+
+                    if (now.QuadPart >= stream->next_grow_qpc)
+                    {
+                        int32_t cap = AAudioStream_getBufferCapacityInFrames(stream->aa_stream);
+                        int32_t target;
+                        stream->target_bursts += wine_grew ? 2 : 1;
+                        if (stream->target_bursts > stream->max_bursts)
+                            stream->target_bursts = stream->max_bursts;
+                        target = stream->frames_per_burst * stream->target_bursts;
+                        if (cap > 0 && target > cap) target = cap;
+                        AAudioStream_setBufferSizeInFrames(stream->aa_stream, target);
+                        stream->next_grow_qpc = now.QuadPart + freq.QuadPart / 2; /* 500 ms cooldown */
+                        TRACE("Underrun (aa=%d wine=%u), bumped buffer to %d bursts (%d frames)\n",
+                              aa_xruns, wine_xruns, stream->target_bursts, target);
+                    }
                 }
             }
             pthread_mutex_unlock(&stream->aa_lock);
@@ -1058,24 +1197,39 @@ static NTSTATUS aaudio_timer_loop(void *args)
         if (ev)
             NtSetEvent(ev, NULL);
 
-        NtDelayExecution(FALSE, &delay);
-        NtQueryPerformanceCounter(&last, NULL);
-
-        if (last.QuadPart - next.QuadPart > stream->period)
+        if (stream->wake_fd >= 0)
         {
-            next.QuadPart = last.QuadPart + stream->period;
-            delay.QuadPart = -stream->period;
+            /* Lock wakeup cadence to AAudio's actual RT callback consumption to
+             * eliminate QPC-vs-DAC clock drift, with period_ms fallback when idle. */
+            struct pollfd pfd = { .fd = stream->wake_fd, .events = POLLIN };
+            int ret = poll(&pfd, 1, period_ms);
+            if (ret > 0 && (pfd.revents & POLLIN))
+            {
+                uint64_t val;
+                while (read(stream->wake_fd, &val, sizeof(val)) > 0) {}
+            }
         }
         else
         {
-            adjust = next.QuadPart - last.QuadPart;
-            if (adjust > stream->period / 2)
-                adjust = stream->period / 2;
-            else if (adjust < -(stream->period / 2))
-                adjust = -(stream->period / 2);
+            NtDelayExecution(FALSE, &delay);
+            NtQueryPerformanceCounter(&last, NULL);
 
-            delay.QuadPart = -(stream->period + adjust);
-            next.QuadPart += stream->period;
+            if (last.QuadPart - next.QuadPart > stream->period)
+            {
+                next.QuadPart = last.QuadPart + stream->period;
+                delay.QuadPart = -stream->period;
+            }
+            else
+            {
+                adjust = next.QuadPart - last.QuadPart;
+                if (adjust > stream->period / 2)
+                    adjust = stream->period / 2;
+                else if (adjust < -(stream->period / 2))
+                    adjust = -(stream->period / 2);
+
+                delay.QuadPart = -(stream->period + adjust);
+                next.QuadPart += stream->period;
+            }
         }
     }
 
@@ -1160,6 +1314,7 @@ static NTSTATUS aaudio_release_render_buffer(void *args)
         stream->wri_offs_frames = (stream->wri_offs_frames + params->written_frames) % stream->bufsize_frames;
         stream->held_frames += params->written_frames;
         stream->written_frames += params->written_frames;
+        stream->ever_filled = TRUE;
         stream->getbuf_last = 0;
         params->result = S_OK;
     }
