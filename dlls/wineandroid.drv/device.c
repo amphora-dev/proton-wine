@@ -425,7 +425,11 @@ static void release_native_window( struct native_win_data *data )
 {
     unsigned int i;
 
-    if (data->parent) pANativeWindow_release( data->parent );
+    if (data->parent)
+    {
+        pANativeWindow_release( data->parent );
+        data->parent = NULL;
+    }
     for (i = 0; i < NB_CACHED_BUFFERS; i++)
     {
         if (data->buffers[i]) pAHardwareBuffer_release(data->buffers[i]);
