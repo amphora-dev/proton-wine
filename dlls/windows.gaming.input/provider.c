@@ -170,9 +170,10 @@ static HRESULT WINAPI wine_provider_get_NonRoamableId( IWineGameControllerProvid
     struct provider *impl = impl_from_IWineGameControllerProvider( iface );
     WCHAR buffer[1024];
     UINT16 vid, pid;
+    int len;
     HRESULT hr;
 
-    FIXME( "iface %p, value %p stub!\n", iface, value );
+    TRACE( "iface %p, value %p\n", iface, value );
 
     if (FAILED(hr = IGameControllerProvider_get_HardwareVendorId( &impl->IGameControllerProvider_iface, &vid ))) return hr;
     if (FAILED(hr = IGameControllerProvider_get_HardwareProductId( &impl->IGameControllerProvider_iface, &pid ))) return hr;
@@ -182,7 +183,7 @@ static HRESULT WINAPI wine_provider_get_NonRoamableId( IWineGameControllerProvid
     {
         const WCHAR *tmp;
         char serial[256];
-        UINT32 len, slot;
+        UINT32 slot;
 
         if (!(tmp = wcschr( impl->device_path + 8, '#' )) || wcsnicmp( tmp - 6, L"&XI_", 4 )) return E_NOTIMPL;
         if (swscanf( tmp - 2, L"%02u#%*u&%255[^&]&", &slot, serial ) != 2) return E_NOTIMPL;
@@ -194,10 +195,13 @@ static HRESULT WINAPI wine_provider_get_NonRoamableId( IWineGameControllerProvid
         }
 
         len = swprintf( buffer, ARRAY_SIZE(buffer), L"{wgi/nrid/:steam-%04X&%04X&%s#%d#%u}", vid, pid, serial, slot, GetCurrentProcessId() );
+        if (len < 0) return E_FAIL;
         return WindowsCreateString( buffer, len, value );
     }
 
-    return E_NOTIMPL;
+    len = swprintf( buffer, ARRAY_SIZE(buffer), L"{wgi/nrid/:%04X&%04X&%ls}", vid, pid, impl->device_path );
+    if (len < 0) return E_FAIL;
+    return WindowsCreateString( buffer, len, value );
 }
 
 static HRESULT WINAPI wine_provider_get_DisplayName( IWineGameControllerProvider *iface, HSTRING *value )
