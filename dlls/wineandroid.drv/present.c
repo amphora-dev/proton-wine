@@ -121,17 +121,55 @@ struct frame
     uint64_t present_id;  /* 0 when the application did not attach one */
 };
 
+/* Local refcount wrapper around ASurfaceControl so completion callbacks can keep
+ * a layer alive without requiring ASurfaceControl_acquire (Android 12 / API 31+). */
+struct surface_layer
+{
+    LONG             ref;
+    ASurfaceControl *control;
+};
+
+static struct surface_layer *surface_layer_create( ANativeWindow *window )
+{
+    struct surface_layer *layer;
+    ASurfaceControl *control;
+
+    if (!(control = pASurfaceControl_createFromWindow( window, "wine-vulkan" ))) return NULL;
+    if (!(layer = malloc( sizeof(*layer) )))
+    {
+        pASurfaceControl_release( control );
+        return NULL;
+    }
+    layer->ref = 1;
+    layer->control = control;
+    return layer;
+}
+
+static void surface_layer_acquire( struct surface_layer *layer )
+{
+    InterlockedIncrement( &layer->ref );
+}
+
+static void surface_layer_release( struct surface_layer *layer )
+{
+    if (!InterlockedDecrement( &layer->ref ))
+    {
+        pASurfaceControl_release( layer->control );
+        free( layer );
+    }
+}
+
 /* The Vulkan surface of one window, as the host sees it. */
 struct presenter
 {
-    struct list      entry;
-    LONG             ref;
-    HWND             hwnd;
-    int              socket;
-    int              wake_fd;     /* eventfd to wake presenter_thread when surface state changes */
-    pthread_mutex_t  lock;
-    ANativeWindow   *window;      /* surface of the client view, NULL while it has none */
-    ASurfaceControl *layer;       /* our layer in it */
+    struct list           entry;
+    LONG                  ref;
+    HWND                  hwnd;
+    int                   socket;
+    int                   wake_fd;     /* eventfd to wake presenter_thread when surface state changes */
+    pthread_mutex_t       lock;
+    ANativeWindow        *window;      /* surface of the client view, NULL while it has none */
+    struct surface_layer *layer;       /* our layer in it */
     struct swapchain swapchains[MAX_SWAPCHAINS];
     struct frame     shown;       /* given to the compositor and not released yet */
     struct frame     waiting;     /* newest frame not given to the compositor yet (when not PRESENT_FIFO) */
@@ -147,8 +185,8 @@ struct presenter
 /* What a transaction's completion needs. */
 struct completion
 {
-    struct presenter *presenter;
-    ASurfaceControl  *layer;
+    struct presenter     *presenter;
+    struct surface_layer *layer;
     struct frame      replaced;             /* the frame this transaction took off the layer */
     int               presented_swapchain;  /* swapchain of the frame this transaction presented */
     uint64_t          presented_id;         /* present_id of that frame, 0 if none */
@@ -193,11 +231,11 @@ static void remove_layer( struct presenter *presenter )
     if (!presenter->layer) return;
     if ((transaction = pASurfaceTransaction_create()))
     {
-        pASurfaceTransaction_reparent( transaction, presenter->layer, NULL );
+        pASurfaceTransaction_reparent( transaction, presenter->layer->control, NULL );
         pASurfaceTransaction_apply( transaction );
         pASurfaceTransaction_delete( transaction );
     }
-    pASurfaceControl_release( presenter->layer );
+    surface_layer_release( presenter->layer );
     presenter->layer = NULL;
 }
 
@@ -271,7 +309,7 @@ static void transaction_complete( void *context, ASurfaceTransactionStats *stats
     struct completion *completion = context;
     struct presenter *presenter = completion->presenter;
 
-    completion->replaced.fence = pASurfaceTransactionStats_getPreviousReleaseFenceFd( stats, completion->layer );
+    completion->replaced.fence = pASurfaceTransactionStats_getPreviousReleaseFenceFd( stats, completion->layer->control );
     send_release( presenter, &completion->replaced,
                   completion->replaced.fence >= 0 ? PRESENT_RELEASE_DISPLAY : 0 );
     if (completion->presented_id)
@@ -295,7 +333,7 @@ static void transaction_complete( void *context, ASurfaceTransactionStats *stats
     }
     pthread_mutex_unlock( &presenter->lock );
 
-    pASurfaceControl_release( completion->layer );
+    surface_layer_release( completion->layer );
     presenter_release( presenter );
     free( completion );
 }
@@ -345,15 +383,15 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
     destination.bottom = height > 0 ? height : swapchain->height;
 
     /* the transaction owns the fence from here on */
-    pASurfaceTransaction_setBuffer( transaction, presenter->layer, swapchain->buffers[frame->image], frame->fence );
-    pASurfaceTransaction_setGeometry( transaction, presenter->layer, &source, &destination, ANATIVEWINDOW_TRANSFORM_IDENTITY );
-    pASurfaceTransaction_setBufferTransparency( transaction, presenter->layer,
+    pASurfaceTransaction_setBuffer( transaction, presenter->layer->control, swapchain->buffers[frame->image], frame->fence );
+    pASurfaceTransaction_setGeometry( transaction, presenter->layer->control, &source, &destination, ANATIVEWINDOW_TRANSFORM_IDENTITY );
+    pASurfaceTransaction_setBufferTransparency( transaction, presenter->layer->control,
                                                 (swapchain->flags & PRESENT_OPAQUE) ? ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE
                                                                                     : ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT );
-    pASurfaceTransaction_setVisibility( transaction, presenter->layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW );
+    pASurfaceTransaction_setVisibility( transaction, presenter->layer->control, ASURFACE_TRANSACTION_VISIBILITY_SHOW );
     /* in order, one per refresh; without it the compositor drops a frame that a newer one overtakes */
     if (pASurfaceTransaction_setEnableBackPressure)
-        pASurfaceTransaction_setEnableBackPressure( transaction, presenter->layer, (swapchain->flags & PRESENT_FIFO) != 0 );
+        pASurfaceTransaction_setEnableBackPressure( transaction, presenter->layer->control, (swapchain->flags & PRESENT_FIFO) != 0 );
 
     completion->presenter = presenter;
     completion->layer = presenter->layer;
@@ -361,7 +399,7 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
     completion->presented_swapchain = frame->swapchain;
     completion->presented_id = frame->present_id;
     InterlockedIncrement( &presenter->ref );
-    pASurfaceControl_acquire( presenter->layer );
+    surface_layer_acquire( presenter->layer );
     pASurfaceTransaction_setOnComplete( transaction, completion, transaction_complete );
 
     presenter->shown = *frame;
@@ -550,7 +588,7 @@ static void *presenter_thread( void *arg )
 static void create_layer( struct presenter *presenter )
 {
     if (!presenter->window) return;
-    if (!(presenter->layer = pASurfaceControl_createFromWindow( presenter->window, "wine-vulkan" )))
+    if (!(presenter->layer = surface_layer_create( presenter->window )))
     {
         LOG( ERROR, "%p: no layer in window %p (not a SurfaceView's surface?)", presenter->hwnd, presenter->window );
         return;

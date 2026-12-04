@@ -375,7 +375,6 @@ DECL_FUNCPTR( ANativeWindow_getHeight );
 DECL_FUNCPTR( AHardwareBuffer_allocate );
 DECL_FUNCPTR( AHardwareBuffer_isSupported );
 DECL_FUNCPTR( ASurfaceControl_createFromWindow );
-DECL_FUNCPTR( ASurfaceControl_acquire );
 DECL_FUNCPTR( ASurfaceControl_release );
 DECL_FUNCPTR( ASurfaceTransaction_create );
 DECL_FUNCPTR( ASurfaceTransaction_delete );
@@ -441,7 +440,6 @@ static void load_android_libs( BOOL host )
         LOAD_FUNCPTR( libandroid, ALooper_removeFd );
         LOAD_FUNCPTR( libandroid, ALooper_release );
         LOAD_FUNCPTR( libandroid, ASurfaceControl_createFromWindow );
-        LOAD_FUNCPTR( libandroid, ASurfaceControl_acquire );
         LOAD_FUNCPTR( libandroid, ASurfaceControl_release );
         LOAD_FUNCPTR( libandroid, ASurfaceTransaction_create );
         LOAD_FUNCPTR( libandroid, ASurfaceTransaction_delete );
