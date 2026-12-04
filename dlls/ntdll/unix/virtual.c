@@ -79,8 +79,10 @@
 #undef host_page_size
 #endif
 
-/* Android 11 (API 30) seccomp kills processes calling userfaultfd (SIGSYS), and
- * unprivileged Android apps cannot use UFFD_FEATURE_WP_ASYNC on newer releases. */
+/* Android: arm64 GKI kernels before 6.10 lack uffd-wp (and WP_ASYNC/PAGEMAP_SCAN
+ * need 6.7+); on newer kernels the untrusted_app SELinux ioctl allowlist for
+ * userfaultfd/pagemap is unverified, and a PAGEMAP_SCAN failure would silently
+ * report no dirty pages. Use software write watches. */
 #if defined(HAVE_LINUX_USERFAULTFD_H) && defined(HAVE_LINUX_FS_H) && !defined(__ANDROID__)
 # include <linux/userfaultfd.h>
 # include <linux/fs.h>
