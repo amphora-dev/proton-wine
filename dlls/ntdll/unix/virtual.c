@@ -79,7 +79,9 @@
 #undef host_page_size
 #endif
 
-#if defined(HAVE_LINUX_USERFAULTFD_H) && defined(HAVE_LINUX_FS_H)
+/* Android 11 (API 30) seccomp kills processes calling userfaultfd (SIGSYS), and
+ * unprivileged Android apps cannot use UFFD_FEATURE_WP_ASYNC on newer releases. */
+#if defined(HAVE_LINUX_USERFAULTFD_H) && defined(HAVE_LINUX_FS_H) && !defined(__ANDROID__)
 # include <linux/userfaultfd.h>
 # include <linux/fs.h>
 #include "uffd_tmp_defs.h"
