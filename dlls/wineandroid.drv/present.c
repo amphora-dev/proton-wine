@@ -32,6 +32,7 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ntstatus.h"
@@ -44,6 +45,94 @@
 /* This side runs in the Java process, where Wine's debug channels do not exist. */
 #define LOG( prio, fmt, ... ) \
     p__android_log_print( ANDROID_LOG_ ## prio, "wineandroid.drv", "%s: " fmt, __func__, ##__VA_ARGS__ )
+
+#define PRESENT_RING_SIZE 128
+
+static pthread_mutex_t present_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static int64_t present_ring[PRESENT_RING_SIZE];
+static unsigned int present_ring_head;
+static unsigned int present_ring_count;
+static BOOL present_first_notified;
+static int present_first_fd = -1;
+static JNIEnv *present_looper_env;
+
+static int present_first_looper_cb( int fd, int events, void *data )
+{
+    uint64_t val;
+    ssize_t r = read( fd, &val, sizeof(val) );
+    (void)r;
+    if (present_looper_env) device_call_frame_presented( present_looper_env );
+    return 1;
+}
+
+void present_init( ALooper *looper, JNIEnv *env )
+{
+    present_looper_env = env;
+    if (present_first_fd >= 0) return;
+    present_first_fd = eventfd( 0, EFD_NONBLOCK | EFD_CLOEXEC );
+    if (present_first_fd >= 0 && looper)
+        pALooper_addFd( looper, present_first_fd, present_first_fd, ALOOPER_EVENT_INPUT,
+                        present_first_looper_cb, NULL );
+}
+
+static void present_record_frame( void )
+{
+    struct timespec ts;
+    int64_t now_ns;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    now_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+
+    pthread_mutex_lock( &present_stats_lock );
+    present_ring[present_ring_head] = now_ns;
+    present_ring_head = (present_ring_head + 1) % PRESENT_RING_SIZE;
+    if (present_ring_count < PRESENT_RING_SIZE) present_ring_count++;
+    pthread_mutex_unlock( &present_stats_lock );
+}
+
+static void present_notify_first_frame( void )
+{
+    BOOL notify = FALSE;
+
+    pthread_mutex_lock( &present_stats_lock );
+    if (!present_first_notified)
+    {
+        present_first_notified = TRUE;
+        notify = TRUE;
+    }
+    pthread_mutex_unlock( &present_stats_lock );
+
+    if (notify && present_first_fd >= 0)
+    {
+        uint64_t one = 1;
+        ssize_t r = write( present_first_fd, &one, sizeof(one) );
+        (void)r;
+    }
+}
+
+jint present_drain_jni( JNIEnv *env, jobject obj, jlongArray out )
+{
+    int64_t tmp[PRESENT_RING_SIZE];
+    jsize cap;
+    unsigned int count, start, i;
+
+    if (!out) return 0;
+    cap = (*env)->GetArrayLength( env, out );
+    if (cap <= 0) return 0;
+
+    pthread_mutex_lock( &present_stats_lock );
+    count = present_ring_count;
+    if (count > (unsigned int)cap) count = (unsigned int)cap;
+    start = (present_ring_head + PRESENT_RING_SIZE - count) % PRESENT_RING_SIZE;
+    for (i = 0; i < count; i++)
+        tmp[i] = present_ring[(start + i) % PRESENT_RING_SIZE];
+    present_ring_count = 0;
+    pthread_mutex_unlock( &present_stats_lock );
+
+    if (count > 0)
+        (*env)->SetLongArrayRegion( env, out, 0, (jsize)count, (const jlong *)tmp );
+    return (jint)count;
+}
 
 /* Both processes: one message, with at most one file descriptor. The descriptor stays the caller's. */
 int present_send( int socket, const struct present_message *msg, int fd )
@@ -372,6 +461,7 @@ static void submit_frame( struct presenter *presenter, struct frame *frame )
 
     pASurfaceTransaction_apply( transaction );
     pASurfaceTransaction_delete( transaction );
+    present_notify_first_frame();
 }
 
 static void handle_frame( struct presenter *presenter, const struct present_message *msg, int fence )
@@ -384,6 +474,8 @@ static void handle_frame( struct presenter *presenter, const struct present_mess
         if (fence >= 0) close( fence );
         return;
     }
+
+    present_record_frame();
 
     /* Every frame, in order: the compositor queues them and the images run out, which paces the program. */
     if ((swapchain->flags & PRESENT_FIFO) || !presenter->in_flight)

@@ -347,6 +347,11 @@ static const JNINativeMethod methods[] =
     { "wine_init", "()V", wine_init_jni }
 };
 
+static const JNINativeMethod optional_methods[] =
+{
+    { "wine_drain_presents", "([J)I", present_drain_jni }
+};
+
 #define DECL_FUNCPTR(f) typeof(f) * p##f = NULL
 #define LOAD_FUNCPTR(lib, func) do { \
     if ((p##func = dlsym( lib, #func )) == NULL) \
@@ -486,6 +491,11 @@ jint JNI_OnLoad( JavaVM *vm, void *reserved )
     if ((*vm)->AttachCurrentThread( vm, &env, NULL ) != JNI_OK) return JNI_ERR;
     if (!(class = (*env)->FindClass( env, WINE_JAVA_CLASS ))) return JNI_ERR;
     (*env)->RegisterNatives( env, class, methods, ARRAY_SIZE( methods ));
+    for (unsigned int i = 0; i < ARRAY_SIZE( optional_methods ); i++)
+    {
+        if ((*env)->RegisterNatives( env, class, &optional_methods[i], 1 ) < 0)
+            (*env)->ExceptionClear( env );
+    }
     (*env)->DeleteLocalRef( env, class );
     return JNI_VERSION_1_6;
 }

@@ -949,6 +949,15 @@ void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int dur
     (*env)->CallVoidMethod( env, object, method, id, low, high, duration_ms );
 }
 
+void device_call_frame_presented( JNIEnv *env )
+{
+    static jmethodID method;
+    jobject object;
+
+    if (!(object = load_java_method( env, &method, "framePresented", "()V" ))) return;
+    (*env)->CallVoidMethod( env, object, method );
+}
+
 typedef int (*ioctl_func)( JNIEnv* env, void *in, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd );
 static const ioctl_func ioctl_funcs[] =
 {
@@ -1162,6 +1171,7 @@ void wine_init_jni( JNIEnv *env, jobject obj )
     }
     pALooper_acquire( looper );
     gamepad_host_init( looper, env );
+    present_init( looper, env );
 
     sockfd = socket( AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0 );
     if (sockfd < 0)

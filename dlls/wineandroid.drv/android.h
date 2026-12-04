@@ -119,6 +119,7 @@ extern int ioctl_set_cursor( int id, int width, int height,
 extern int ioctl_present_connect( HWND hwnd );
 extern int ioctl_set_pointer_capture( BOOL capture );
 extern void device_call_gamepad_rumble( JNIEnv *env, int id, int low, int high, int duration_ms );
+extern void device_call_frame_presented( JNIEnv *env );
 
 /* host-side gamepad hub */
 extern void gamepad_host_init( ALooper *looper, JNIEnv *env );
@@ -171,6 +172,7 @@ struct present_message
 };
 
 /* host process side */
+extern void present_init( ALooper *looper, JNIEnv *env );
 extern int present_connect( HWND hwnd, struct ANativeWindow *window );
 extern void present_surface_changed( HWND hwnd, struct ANativeWindow *window );
 /* both sides: one message, with at most one file descriptor */
@@ -222,6 +224,7 @@ extern void update_keyboard_lock_state( WORD vkey, UINT state );
 /* JNI entry points */
 extern void looper_init( JNIEnv *env, jobject obj );
 extern void wine_init_jni( JNIEnv *env, jobject obj );
+extern jint present_drain_jni( JNIEnv *env, jobject obj, jlongArray out );
 extern void desktop_changed( JNIEnv *env, jobject obj, jint width, jint height );
 extern void config_changed( JNIEnv *env, jobject obj, jint dpi );
 extern void surface_changed( JNIEnv *env, jobject obj, jint win, jobject surface,
