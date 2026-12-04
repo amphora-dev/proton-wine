@@ -349,6 +349,317 @@ static void load_hal_driver( const char *path, PFN_vkGetInstanceProcAddr *instan
     TRACE( "using %s (%s) from %s\n", debugstr_a(module->name), debugstr_a(module->author), debugstr_a(path) );
 }
 
+/* Optional Vulkan layer chaining (e.g. Fossilize pipeline recorder) between wineandroid.drv and the
+ * underlying HAL driver, without introducing a Khronos Vulkan loader. Active only when both
+ * WINE_ANDROID_VULKAN_LAYER and FOSSILIZE_DUMP_PATH are set. */
+
+#define ANDROID_VK_STYPE_LOADER_INSTANCE_CREATE_INFO 47
+#define ANDROID_VK_STYPE_LOADER_DEVICE_CREATE_INFO   48
+#define ANDROID_VK_LAYER_LINK_INFO                   0
+
+struct android_vk_layer_instance_link
+{
+    struct android_vk_layer_instance_link *pNext;
+    PFN_vkGetInstanceProcAddr              pfnNextGetInstanceProcAddr;
+    void                                  *pfnNextGetPhysicalDeviceProcAddr;
+};
+
+struct android_vk_layer_instance_create_info
+{
+    VkStructureType sType;
+    const void     *pNext;
+    uint32_t        function;
+    union
+    {
+        struct android_vk_layer_instance_link *pLayerInfo;
+        void                                  *pad[2];
+    } u;
+};
+
+struct android_vk_layer_device_link
+{
+    struct android_vk_layer_device_link *pNext;
+    PFN_vkGetInstanceProcAddr            pfnNextGetInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr              pfnNextGetDeviceProcAddr;
+};
+
+struct android_vk_layer_device_create_info
+{
+    VkStructureType sType;
+    const void     *pNext;
+    uint32_t        function;
+    union
+    {
+        struct android_vk_layer_device_link *pLayerInfo;
+        void                                *pad[2];
+    } u;
+};
+
+static PFN_vkGetInstanceProcAddr icd_vkGetInstanceProcAddr;
+static PFN_vkGetDeviceProcAddr   icd_vkGetDeviceProcAddr;
+static PFN_vkGetInstanceProcAddr layer_vkGetInstanceProcAddr;
+static PFN_vkGetDeviceProcAddr   layer_vkGetDeviceProcAddr;
+
+static PFN_vkEnumeratePhysicalDevices         icd_vkEnumeratePhysicalDevices;
+static PFN_vkEnumeratePhysicalDeviceGroups    icd_vkEnumeratePhysicalDeviceGroups;
+static PFN_vkEnumeratePhysicalDeviceGroupsKHR icd_vkEnumeratePhysicalDeviceGroupsKHR;
+static PFN_vkAllocateCommandBuffers           icd_vkAllocateCommandBuffers;
+
+/* Skip our own prepended loader link struct before calling the underlying ICD directly. */
+static const void *strip_our_loader_pnext( const void *pnext, VkStructureType stype )
+{
+    const VkBaseInStructure *cur = pnext;
+    if (cur && cur->sType == stype) return cur->pNext;
+    return pnext;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkCreateInstance( const VkInstanceCreateInfo *create_info,
+                                                          const VkAllocationCallbacks *allocator,
+                                                          VkInstance *instance )
+{
+    PFN_vkCreateInstance fn = (void *)icd_vkGetInstanceProcAddr( NULL, "vkCreateInstance" );
+    VkInstanceCreateInfo info = *create_info;
+    VkResult res;
+
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    info.pNext = strip_our_loader_pnext( info.pNext, ANDROID_VK_STYPE_LOADER_INSTANCE_CREATE_INFO );
+    res = fn( &info, allocator, instance );
+    if (!res && *instance)
+    {
+        /* Assign a unique dispatch key per instance so the layer's dispatch map never collides
+         * on Turnip's bare ICD_LOADER_MAGIC when multiple VkInstances exist. */
+        *(void **)*instance = *instance;
+        if (hal_module && !hal_vkGetDeviceProcAddr)
+            hal_vkGetDeviceProcAddr = (void *)icd_vkGetInstanceProcAddr( *instance, "vkGetDeviceProcAddr" );
+    }
+    return res;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkEnumeratePhysicalDevices( VkInstance instance, uint32_t *count,
+                                                                    VkPhysicalDevice *gpus )
+{
+    VkResult res;
+    uint32_t i;
+
+    if (!icd_vkEnumeratePhysicalDevices) return VK_ERROR_INITIALIZATION_FAILED;
+    res = icd_vkEnumeratePhysicalDevices( instance, count, gpus );
+    if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && gpus && count)
+    {
+        void *key = *(void **)instance;
+        for (i = 0; i < *count; i++) *(void **)gpus[i] = key;
+    }
+    return res;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkEnumeratePhysicalDeviceGroups( VkInstance instance, uint32_t *count,
+                                                                         VkPhysicalDeviceGroupProperties *groups )
+{
+    VkResult res;
+    uint32_t g, i;
+
+    if (!icd_vkEnumeratePhysicalDeviceGroups) return VK_ERROR_INITIALIZATION_FAILED;
+    res = icd_vkEnumeratePhysicalDeviceGroups( instance, count, groups );
+    if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && groups && count)
+    {
+        void *key = *(void **)instance;
+        for (g = 0; g < *count; g++)
+            for (i = 0; i < groups[g].physicalDeviceCount; i++)
+                *(void **)groups[g].physicalDevices[i] = key;
+    }
+    return res;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkEnumeratePhysicalDeviceGroupsKHR( VkInstance instance, uint32_t *count,
+                                                                            VkPhysicalDeviceGroupProperties *groups )
+{
+    VkResult res;
+    uint32_t g, i;
+
+    if (!icd_vkEnumeratePhysicalDeviceGroupsKHR) return VK_ERROR_INITIALIZATION_FAILED;
+    res = icd_vkEnumeratePhysicalDeviceGroupsKHR( instance, count, groups );
+    if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && groups && count)
+    {
+        void *key = *(void **)instance;
+        for (g = 0; g < *count; g++)
+            for (i = 0; i < groups[g].physicalDeviceCount; i++)
+                *(void **)groups[g].physicalDevices[i] = key;
+    }
+    return res;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkCreateDevice( VkPhysicalDevice physical_device,
+                                                        const VkDeviceCreateInfo *create_info,
+                                                        const VkAllocationCallbacks *allocator,
+                                                        VkDevice *device )
+{
+    PFN_vkCreateDevice fn = (void *)icd_vkGetInstanceProcAddr( NULL, "vkCreateDevice" );
+    VkDeviceCreateInfo info = *create_info;
+    VkResult res;
+
+    if (!fn)
+    {
+        /* Turnip resolves vkCreateDevice via the parent VkInstance. */
+        VkInstance inst = (VkInstance)*(void **)physical_device;
+        fn = (void *)icd_vkGetInstanceProcAddr( inst, "vkCreateDevice" );
+    }
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    info.pNext = strip_our_loader_pnext( info.pNext, ANDROID_VK_STYPE_LOADER_DEVICE_CREATE_INFO );
+    res = fn( physical_device, &info, allocator, device );
+    if (!res && *device) *(void **)*device = *device;
+    return res;
+}
+
+static VkResult VKAPI_CALL icd_dispatch_vkAllocateCommandBuffers( VkDevice device,
+                                                                  const VkCommandBufferAllocateInfo *alloc_info,
+                                                                  VkCommandBuffer *cmds )
+{
+    VkResult res;
+    uint32_t i;
+
+    if (!icd_vkAllocateCommandBuffers) return VK_ERROR_INITIALIZATION_FAILED;
+    res = icd_vkAllocateCommandBuffers( device, alloc_info, cmds );
+    if (res == VK_SUCCESS && cmds && alloc_info)
+    {
+        void *key = *(void **)device;
+        for (i = 0; i < alloc_info->commandBufferCount; i++) *(void **)cmds[i] = key;
+    }
+    return res;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL icd_dispatch_vkGetDeviceProcAddr( VkDevice device, const char *name )
+{
+    PFN_vkVoidFunction fn = icd_vkGetDeviceProcAddr( device, name );
+    if (!fn) return NULL;
+    if (!strcmp( name, "vkAllocateCommandBuffers" ))
+    {
+        icd_vkAllocateCommandBuffers = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkAllocateCommandBuffers;
+    }
+    return fn;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL icd_dispatch_vkGetInstanceProcAddr( VkInstance instance, const char *name )
+{
+    PFN_vkVoidFunction fn = icd_vkGetInstanceProcAddr( instance, name );
+    if (!fn) return NULL;
+    if (!strcmp( name, "vkCreateInstance" )) return (PFN_vkVoidFunction)icd_dispatch_vkCreateInstance;
+    if (!strcmp( name, "vkCreateDevice" )) return (PFN_vkVoidFunction)icd_dispatch_vkCreateDevice;
+    if (!strcmp( name, "vkEnumeratePhysicalDevices" ))
+    {
+        icd_vkEnumeratePhysicalDevices = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkEnumeratePhysicalDevices;
+    }
+    if (!strcmp( name, "vkEnumeratePhysicalDeviceGroups" ))
+    {
+        icd_vkEnumeratePhysicalDeviceGroups = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkEnumeratePhysicalDeviceGroups;
+    }
+    if (!strcmp( name, "vkEnumeratePhysicalDeviceGroupsKHR" ))
+    {
+        icd_vkEnumeratePhysicalDeviceGroupsKHR = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkEnumeratePhysicalDeviceGroupsKHR;
+    }
+    if (!strcmp( name, "vkAllocateCommandBuffers" ))
+    {
+        icd_vkAllocateCommandBuffers = (void *)fn;
+        return (PFN_vkVoidFunction)icd_dispatch_vkAllocateCommandBuffers;
+    }
+    return fn;
+}
+
+static VkResult VKAPI_CALL layer_wrap_vkCreateInstance( const VkInstanceCreateInfo *create_info,
+                                                        const VkAllocationCallbacks *allocator,
+                                                        VkInstance *instance )
+{
+    PFN_vkCreateInstance fn = (void *)layer_vkGetInstanceProcAddr( NULL, "vkCreateInstance" );
+    struct android_vk_layer_instance_link link = { NULL, icd_dispatch_vkGetInstanceProcAddr, NULL };
+    struct android_vk_layer_instance_create_info chain =
+    {
+        .sType = ANDROID_VK_STYPE_LOADER_INSTANCE_CREATE_INFO,
+        .pNext = create_info->pNext,
+        .function = ANDROID_VK_LAYER_LINK_INFO,
+        .u.pLayerInfo = &link,
+    };
+    VkInstanceCreateInfo info = *create_info;
+
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    info.pNext = &chain;
+    return fn( &info, allocator, instance );
+}
+
+static VkResult VKAPI_CALL layer_wrap_vkCreateDevice( VkPhysicalDevice physical_device,
+                                                      const VkDeviceCreateInfo *create_info,
+                                                      const VkAllocationCallbacks *allocator,
+                                                      VkDevice *device )
+{
+    VkInstance inst = (VkInstance)*(void **)physical_device;
+    PFN_vkCreateDevice fn = (void *)layer_vkGetInstanceProcAddr( inst, "vkCreateDevice" );
+    struct android_vk_layer_device_link link =
+    {
+        NULL,
+        icd_dispatch_vkGetInstanceProcAddr,
+        icd_dispatch_vkGetDeviceProcAddr,
+    };
+    struct android_vk_layer_device_create_info chain =
+    {
+        .sType = ANDROID_VK_STYPE_LOADER_DEVICE_CREATE_INFO,
+        .pNext = create_info->pNext,
+        .function = ANDROID_VK_LAYER_LINK_INFO,
+        .u.pLayerInfo = &link,
+    };
+    VkDeviceCreateInfo info = *create_info;
+
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    info.pNext = &chain;
+    return fn( physical_device, &info, allocator, device );
+}
+
+static PFN_vkVoidFunction VKAPI_CALL layer_wrap_vkGetInstanceProcAddr( VkInstance instance, const char *name )
+{
+    if (!name) return NULL;
+    if (!strcmp( name, "vkCreateInstance" )) return (PFN_vkVoidFunction)layer_wrap_vkCreateInstance;
+    if (!strcmp( name, "vkCreateDevice" )) return (PFN_vkVoidFunction)layer_wrap_vkCreateDevice;
+    if (!instance) return icd_vkGetInstanceProcAddr( NULL, name );
+    return layer_vkGetInstanceProcAddr( instance, name );
+}
+
+static PFN_vkVoidFunction VKAPI_CALL layer_wrap_vkGetDeviceProcAddr( VkDevice device, const char *name )
+{
+    return layer_vkGetDeviceProcAddr( device, name );
+}
+
+static void maybe_load_vulkan_layer( PFN_vkGetInstanceProcAddr *instance_proc_addr,
+                                     PFN_vkGetDeviceProcAddr *device_proc_addr )
+{
+    const char *layer_path = getenv( "WINE_ANDROID_VULKAN_LAYER" );
+    const char *dump_path = getenv( "FOSSILIZE_DUMP_PATH" );
+    PFN_vkGetInstanceProcAddr gipa;
+    PFN_vkGetDeviceProcAddr gdpa;
+    void *handle;
+
+    if (!layer_path || !*layer_path || !dump_path || !*dump_path) return;
+    if (!(handle = dlopen( layer_path, RTLD_NOW | RTLD_LOCAL )))
+    {
+        ERR( "failed to load Vulkan layer %s: %s\n", debugstr_a(layer_path), dlerror() );
+        return;
+    }
+    gipa = dlsym( handle, "vkGetInstanceProcAddr" );
+    gdpa = dlsym( handle, "vkGetDeviceProcAddr" );
+    if (!gipa || !gdpa)
+    {
+        ERR( "%s missing vkGetInstanceProcAddr / vkGetDeviceProcAddr\n", debugstr_a(layer_path) );
+        dlclose( handle );
+        return;
+    }
+    icd_vkGetInstanceProcAddr = *instance_proc_addr;
+    icd_vkGetDeviceProcAddr = *device_proc_addr;
+    layer_vkGetInstanceProcAddr = gipa;
+    layer_vkGetDeviceProcAddr = gdpa;
+    *instance_proc_addr = layer_wrap_vkGetInstanceProcAddr;
+    *device_proc_addr = layer_wrap_vkGetDeviceProcAddr;
+    p__android_log_print( ANDROID_LOG_INFO, "wine", "vulkan: chained layer %s (dump=%s)", layer_path, dump_path );
+}
+
 
 /* Frame rate */
 
@@ -2203,6 +2514,7 @@ static void android_wrap_host_proc_addr( PFN_vkGetInstanceProcAddr *instance_pro
     const char *hal = getenv( "WINE_ANDROID_VULKAN_HAL" );
 
     if (hal && *hal) load_hal_driver( hal, instance_proc_addr, device_proc_addr );
+    maybe_load_vulkan_layer( instance_proc_addr, device_proc_addr );
     host_vkGetInstanceProcAddr = *instance_proc_addr;
     host_vkGetDeviceProcAddr = *device_proc_addr;
     /* the global functions; the others are kept when win32u looks them up for an instance */
