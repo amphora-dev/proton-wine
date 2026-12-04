@@ -1,6 +1,5 @@
 MODULE    = wineandroid.drv
 UNIXLIB   = wineandroid.so
-IMPORTS   = ntoskrnl
 UNIX_LIBS = -lwin32u $(PTHREAD_LIBS)
 
 # Amphora hosts the Activity itself. Do not build Wine's wine-debug.apk
