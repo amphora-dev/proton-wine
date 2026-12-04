@@ -461,7 +461,7 @@ static struct native_win_data *create_native_win_data( HWND hwnd, BOOL opengl )
     data->hwnd = hwnd;
     data->opengl = opengl;
     if (!opengl) data->api = NATIVE_WINDOW_API_CPU;
-    data->buffer_format = PF_BGRA_8888;
+    data->buffer_format = PF_RGBA_8888;
     data_map[idx] = data;
     for (i = 0; i < NB_CACHED_BUFFERS; i++) data->buffer_lru[i] = -1;
     return data;
@@ -496,6 +496,7 @@ void register_native_window( HWND hwnd, struct ANativeWindow *win, BOOL opengl )
     data->parent = win;
     data->generation++;
     if (data->api) win->perform( win, NATIVE_WINDOW_API_CONNECT, data->api );
+    if (!opengl) win->perform( win, NATIVE_WINDOW_SET_USAGE, (int)AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN );
     win->perform( win, NATIVE_WINDOW_SET_BUFFERS_FORMAT, data->buffer_format );
     win->setSwapInterval( win, data->swap_interval );
     if (opengl) present_surface_changed( hwnd, win );
@@ -1488,7 +1489,7 @@ static int perform( ANativeWindow *window, int operation, ... )
                 ret = -EINVAL;
             }
 
-            if (b && (ret = pAHardwareBuffer_lock( b, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &buffer_ret->bits )))
+            if (b && (ret = pAHardwareBuffer_lock( b, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &buffer_ret->bits )))
             {
                 WARN( "AHardwareBuffer_lock %p failed %d %s\n", win->hwnd, ret, strerror(-ret) );
                 window->cancelBuffer( window, buffer, -1 );
